@@ -49,9 +49,6 @@ so still use a network you trust.
 Other options: `--port` (web page port, default 8080), `--qlab-host` and
 `--qlab-port` (default 127.0.0.1 and 53000). Run with `--help` for details.
 
-If something is wrong at the start (port in use, QLab not open, wrong passcode
-and so on), the terminal says what it is.
-
 ## Usage
 
 - Tap a cue to select it. GO then starts this cue, as in QLab.
@@ -63,14 +60,11 @@ and so on), the terminal says what it is.
   Choosing a cue list also switches it in QLab.
 - Seek: when switched on, tapping the waveform jumps the selected cue to that
   position, even while it is playing. Be careful with this during a show.
+- The page fills the screen. Long cue lists and notes scroll inside their panels.
 - The bar at the bottom also shows or hides notes and waveform, switches between
   dark and light mode and changes the page size. On a wide page or at a smaller
   size, pre-wait and post-wait get their own columns.
 - Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
-
-If the connection is lost, the cue list turns grey. Cues may still be running in
-QLab. Anything you press in the meantime is not carried out later. Once the
-connection is back, check QLab and press again if needed.
 
 <img src="docs/screenshot-compact.png" alt="Compact view at 80% with a folded group, the workspace menu, pre-wait and post-wait columns, notes hidden and Seek switched on" width="600">
 

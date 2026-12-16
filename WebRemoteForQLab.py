@@ -401,7 +401,7 @@ class Poller(threading.Thread):
                 "number": c.get("number", ""),
                 "name": st["name"],
                 "type": c.get("type", ""),
-                "color": c.get("colorName", "none"),
+                "color": c.get("colorName/live") or c.get("colorName") or "none",
                 "flagged": bool(c.get("flagged")),
                 "armed": c.get("armed", True) is not False,
                 "duration": st["duration"],
@@ -843,28 +843,41 @@ PAGE = r"""<!DOCTYPE html>
   html,body { margin:0; background:var(--bg); color:var(--text);
               font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;
               -webkit-font-smoothing:antialiased; }
-  html { -webkit-text-size-adjust:100%; text-size-adjust:100%; }
+  html { -webkit-text-size-adjust:none; text-size-adjust:none; }
   /* extra room at the top/bottom so the iPad status bar / home indicator never cover anything */
-  #app { width:100%; max-width:1000px; margin:0 auto;
+  /* The page size is a CSS zoom. Safari on iPad and iPhone does not apply it to text, so all font sizes
+     in here are multiplied by --font, see fontFactor() */
+  #app { --font:1; font-size:calc(16px * var(--font)); width:100%; max-width:1000px; margin:0 auto;
          padding:calc(28px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px))
-                 calc(20px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px)); }
+                 0 calc(16px + env(safe-area-inset-left, 0px)); }
+  /* The page is as high as the screen (set in applyWidth). If not everything fits, #middle (cue list and notes) gets smaller
+     and scrolls inside. On a very low screen it stops shrinking and the page scrolls instead. */
+  #app { display:flex; flex-direction:column; }
+  #app > * { flex:none; }
+  #app::after { content:""; flex:none; height:calc(20px + env(safe-area-inset-bottom, 0px)); }      /* space at the bottom */
+  /* The grid gives both their minimum, then the rest evenly until one has all it needs. --rows: rows in the list */
+  #app > #middle { --list-min:calc(30px + 30px * min(var(--rows, 1), 6)); --notes-min:100px;
+                   flex:0 1 auto; min-height:calc(var(--list-min) + var(--notes-min)); display:grid; grid-template-columns:minmax(0,1fr);
+                   grid-template-rows:minmax(var(--list-min), max-content) minmax(var(--notes-min), max-content); }
+  #app > #middle.no-notes { --notes-min:0px; grid-template-rows:minmax(var(--list-min), max-content); }
+  .lost #middle { --list-min:190px !important; }
 
   /* transport: GO / Panic / previous / next */
   .buttons { display:grid; grid-template-columns:200fr 150fr 150fr 110fr 110fr; gap:12px; height:90px; }
   .btn { border-radius:10px; display:flex; align-items:center; justify-content:center;
-         font-size:30px; font-weight:600; letter-spacing:.5px; cursor:pointer; user-select:none;
+         font-size:calc(30px * var(--font)); font-weight:600; letter-spacing:.5px; cursor:pointer; user-select:none;
          -webkit-user-select:none; touch-action:manipulation; transition:filter .06s, transform .06s; }
   .btn:active, .btn.down { filter:brightness(var(--press)); transform:scale(.98); }
   #go    { background:var(--go); border:2px solid var(--green); color:#fff; }
-  #stop  { background:var(--stop); border:2px solid var(--yellow); color:var(--stop-text); font-size:24px; }
-  #panic { background:var(--panic); border:2px solid #d9342b; color:#fff; font-size:24px; }
-  #prev, #next { background:var(--arrow); border:2px solid var(--arrow-edge); color:#1b1b1b; font-size:26px; }
+  #stop  { background:var(--stop); border:2px solid var(--yellow); color:var(--stop-text); font-size:calc(24px * var(--font)); }
+  #panic { background:var(--panic); border:2px solid #d9342b; color:#fff; font-size:calc(24px * var(--font)); }
+  #prev, #next { background:var(--arrow); border:2px solid var(--arrow-edge); color:#1b1b1b; font-size:calc(26px * var(--font)); }
   .small .buttons { gap:8px; }
-  .small #stop, .small #panic { font-size:17px; letter-spacing:0; }
+  .small #stop, .small #panic { font-size:calc(17px * var(--font)); letter-spacing:0; }
 
   /* info line: cue list - clock - total */
   .info { display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:8px 12px;
-          margin:12px 0 10px; padding:0 4px; font-size:14px; color:var(--header); }
+          margin:12px 0 10px; padding:0 4px; font-size:calc(14px * var(--font)); color:var(--header); }
   /* dropdowns for the workspace and the cue list; plain text while there is only one to choose */
   .menu-box { position:relative; min-width:0; }
   .menu-label { display:flex; align-items:center; gap:8px; color:var(--text); }
@@ -887,19 +900,18 @@ PAGE = r"""<!DOCTYPE html>
   .menu div.current.active::after { color:#fff; }
   .menu-title { flex:none; color:var(--header); }
   .menu-box.empty .menu-label { visibility:hidden; }      /* nothing known yet: keep the space */
-  #ws-menu { margin-bottom:10px; font-size:20px; font-weight:600; }      /* the page's heading */
+  #ws-menu { margin-bottom:10px; font-size:calc(20px * var(--font)); font-weight:600; }      /* the page's heading */
   #ws-menu .menu-title { font-weight:400; }
-  #ws-menu .menu { font-size:16px; font-weight:400; }
+  #ws-menu .menu { font-size:calc(16px * var(--font)); font-weight:400; }
   .small .menu-title { display:none; }
   #readonly { display:none; margin-bottom:10px; padding:8px 12px; border-radius:6px; text-align:center;
-              background:var(--seek-bg); color:var(--on-text); border:1px solid var(--seek); font-size:14px; }
+              background:var(--seek-bg); color:var(--on-text); border:1px solid var(--seek); font-size:calc(14px * var(--font)); }
   .readonly #readonly { display:block; }
   .readonly .btn { opacity:.3; }
-  #clock { text-align:center; font-size:20px; color:var(--text); font-variant-numeric:tabular-nums; min-width:110px; }
+  #clock { text-align:center; font-size:calc(20px * var(--font)); color:var(--text); font-variant-numeric:tabular-nums; min-width:110px; }
   #total { text-align:right; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
   /* connection lost: the last known state stays visible, but grey and frozen, under a message */
-  #list-box { position:relative; }
-  .lost #list-box { min-height:190px; }
+  #list-box { position:relative; min-height:0; display:flex; flex-direction:column; }
   .lost #list, .lost #notes-panel, .lost #wave-panel { filter:grayscale(1); opacity:.3; }
   .lost .icon { animation-play-state:paused !important; }
   #lost { display:none; position:absolute; inset:0; z-index:5; align-items:center; justify-content:center; }
@@ -907,10 +919,10 @@ PAGE = r"""<!DOCTYPE html>
   #lost > div { max-width:90%; overflow-wrap:anywhere; padding:18px 26px; border-radius:10px; text-align:center; background:#a3211a;
                 border:2px solid #ff6b61; color:#fff; box-shadow:0 8px 30px rgba(0,0,0,.7); }
   .loading #lost > div { background:var(--raised); border-color:var(--edge); color:var(--text); }
-  #lost-text { font-size:24px; font-weight:700; }
-  #lost-sub { margin-top:6px; font-size:15px; line-height:21px; font-variant-numeric:tabular-nums; }
+  #lost-text { font-size:calc(24px * var(--font)); font-weight:700; }
+  #lost-sub { margin-top:6px; font-size:calc(15px * var(--font)); line-height:21px; font-variant-numeric:tabular-nums; }
   #toast { position:fixed; left:50%; top:132px; transform:translateX(-50%); z-index:20; width:max-content; max-width:88%; padding:12px 20px;
-           border-radius:8px; background:#e8862a; color:#1b1b1b; font-size:18px; font-weight:700;
+           border-radius:8px; background:#e8862a; color:#1b1b1b; font-size:calc(18px * var(--font)); font-weight:700;
            text-align:center; box-shadow:0 6px 20px rgba(0,0,0,.6); pointer-events:none; }
   .loading #lost-sub { display:none; }
 
@@ -919,42 +931,44 @@ PAGE = r"""<!DOCTYPE html>
      The duration column is sized in "ch" (width of one digit of the current font), so it always
      fits "00:00.00  -00:00.00" whatever the page size or the iPad's minimum font size (dots,
      colons and spaces are narrower than 1ch); the name column gives way, never the times.
-     .hours: a cue of 100 minutes or more. .narrow: running cues show the remaining time only. */
+     .hours: a time of one hour or more. .narrow: running cues show the remaining time only. */
   .list { border:1px solid var(--line); border-radius:6px; overflow:hidden; background:var(--row-b);
           position:relative; --dur:calc(16ch + 20px); --w:0px; }
-  .list.hours { --dur:calc(18ch + 20px); }
+  .list.hours { --dur:calc(20ch + 20px); }
   .list.narrow { --dur:calc(8ch + 20px); }
-  .list.narrow.hours { --dur:calc(9ch + 20px); }
+  .list.narrow.hours { --dur:calc(11ch + 20px); }
   /* .wide: room for the columns with the pre-wait and post-wait */
   .list.wide { --w:calc(8ch + 24px); }
+  .list.wide.hours { --w:calc(11ch + 24px); }
   .w-col { display:none !important; }
   .list.wide .w-col { display:flex !important; }
   .list.wide .cols { grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--w) var(--dur) var(--w) 38px; }
-  .list.long { max-height:630px; overflow-y:auto; }      /* header + 20 rows, then scroll */
+  #list { min-height:0; overflow-y:auto; }
   .cols { display:grid; align-items:center;
           grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--dur) 38px; }
   .head { position:sticky; top:0; z-index:2; height:28px; background:var(--head); border-bottom:1px solid var(--line); color:var(--header);
-          font-size:14px; }   /* same font size as the rows, so the ch-based columns line up */
-  .head > div { font-size:13px; padding:0 6px; border-left:1px solid var(--line); height:100%; display:flex; align-items:center; }
+          font-size:calc(14px * var(--font)); }   /* same font size as the rows, so the ch-based columns line up */
+  .head > div { font-size:calc(13px * var(--font)); padding:0 6px; border-left:1px solid var(--line); height:100%; display:flex; align-items:center; }
   .head > div:nth-child(-n+3) { border-left:none; }
   .head .c-num { justify-content:center; }
   .head .c-dur { justify-content:flex-end; }
-  .row { scroll-margin:58px 0 30px; height:30px; font-size:14px; position:relative; cursor:pointer; user-select:none;
+  .row { scroll-margin:58px 0 30px; height:30px; font-size:calc(14px * var(--font)); position:relative; cursor:pointer; user-select:none;
          -webkit-user-select:none; touch-action:manipulation; }
   .row { background:var(--row-b); }
   .row.odd { background:var(--row-a); }
+  .row.tinted { background-image:linear-gradient(var(--tint), var(--tint)); }      /* cue colour, over the row's own */
   .row.selected { background:var(--select) !important; color:#fff; }
   .row.disarmed { color:var(--dim); }
   .row > div { overflow:hidden; white-space:nowrap; }
   .c-mark { height:100%; position:relative; }
-  .row.playhead .c-mark::before { content:""; position:absolute; left:0; top:4px; bottom:4px;
-           border-left:10px solid var(--mark); border-top:11px solid transparent; border-bottom:11px solid transparent; }
+  .row.playhead .c-mark::before { content:""; position:absolute; left:5px; top:4px; bottom:4px;      /* right of the swatch */
+           border-left:9px solid var(--mark); border-top:11px solid transparent; border-bottom:11px solid transparent; }
   .c-status, .c-type { display:flex; align-items:center; justify-content:center; }
   .c-num { text-align:center; text-overflow:ellipsis; font-variant-numeric:tabular-nums; padding:0 4px; }
   .c-name, .head > .c-name { padding:0 calc(8px + 4px * var(--i, 0)) 0 36px;
            text-overflow:ellipsis; }   /* left: room for the fold arrow, right: for the group frames */
   .c-dur { position:relative; height:24px; margin-right:6px; display:flex; align-items:center;
-           justify-content:flex-end; padding-right:8px; font-size:13px; font-variant-numeric:tabular-nums;
+           justify-content:flex-end; padding-right:8px; font-size:calc(13px * var(--font)); font-variant-numeric:tabular-nums;
            border:1px solid transparent; border-radius:3px; }
   .c-dur .bar { position:absolute; left:0; top:0; bottom:0; width:0; background:var(--bar); }
   .c-dur span { position:relative; white-space:pre; }
@@ -972,7 +986,7 @@ PAGE = r"""<!DOCTYPE html>
   /* Groups: plain nested blocks around the rows, nothing is indented. The frame is drawn on top of
      the name column only and takes no space; each level (--i) is a little smaller than the one
      around it. The offsets repeat the widths in .cols, so the font size must be that of the rows. */
-  #rows { font-size:14px; }
+  #rows { font-size:calc(14px * var(--font)); }
   .group { position:relative; --i:0; }
   .group .group { --i:1; }
   .group .group .group { --i:2; }
@@ -988,10 +1002,10 @@ PAGE = r"""<!DOCTYPE html>
   .list.narrow .c-name { padding-left:24px; }
   .list.narrow .c-fold { padding-left:26px; width:52px; }
   /* folded group that hides the playhead / the selected cue */
-  .row.playhead-inside .c-mark::before { content:""; position:absolute; left:1px; top:10px; width:9px; height:9px;
+  .row.playhead-inside .c-mark::before { content:""; position:absolute; left:5px; top:10px; width:9px; height:9px;
            border:2px solid var(--mark); border-radius:50%; }
   .row.selected-inside { background:var(--inside); }
-  .swatch { position:absolute; left:14px; top:0; bottom:0; width:3px; }
+  .swatch { position:absolute; left:0; top:0; bottom:0; width:4px; }
   svg.icon { width:18px; height:18px; stroke:currentColor; fill:none; stroke-width:1.6;
              stroke-linecap:round; stroke-linejoin:round; }
   .st-run   { color:var(--green); }
@@ -1004,24 +1018,25 @@ PAGE = r"""<!DOCTYPE html>
   #panic.active { animation:panic .6s ease-in-out infinite alternate; }
   @keyframes spin { to { transform:rotate(360deg); } }
   @keyframes panic { from { background:var(--pulse-a); } to { background:var(--pulse-b); } }
-  .empty { padding:14px; text-align:center; color:var(--dim); font-size:14px; }
+  .empty { padding:14px; text-align:center; color:var(--dim); font-size:calc(14px * var(--font)); }
 
   /* notes of the selected cue */
-  .notes { margin-top:12px; border:1px solid var(--line); border-radius:6px; background:var(--panel); }
-  .notes .title, .wave .title { height:26px; padding:0 10px; display:flex; align-items:center; font-size:12px;
+  .notes { margin-top:12px; border:1px solid var(--line); border-radius:6px; background:var(--panel); overflow:hidden;
+           min-height:0; display:flex; flex-direction:column; }
+  .notes .title, .wave .title { flex:none; height:26px; padding:0 10px; display:flex; align-items:center; font-size:calc(12px * var(--font));
                   color:var(--header); border-bottom:1px solid var(--line); background:var(--raised);
                   text-transform:uppercase; letter-spacing:.6px; }
-  #notes { padding:8px 10px; min-height:60px; max-height:456px; overflow-y:auto; font-size:14px;   /* 20 lines */
+  #notes { padding:8px 10px; min-height:60px; overflow-y:auto; font-size:calc(14px * var(--font));
            line-height:22px; white-space:pre-wrap; overflow-wrap:anywhere; }
 
   /* waveform of the selected cue */
-  .wave { margin-top:12px; border:1px solid var(--line); border-radius:6px; background:var(--panel); }
+  .wave { margin-top:12px; border:1px solid var(--line); border-radius:6px; background:var(--panel); overflow:hidden; }
   .wave .title { justify-content:space-between; gap:12px; }
   .wave .title > span:last-child { flex:none; }          /* the name gives way, never the time */
   #wave-name { min-width:0; overflow:hidden; white-space:pre; text-overflow:ellipsis; text-transform:none;
-               letter-spacing:0; font-size:13px; color:var(--text); }
+               letter-spacing:0; font-size:calc(13px * var(--font)); color:var(--text); }
   #wave-time { white-space:pre; font-variant-numeric:tabular-nums; text-transform:none; letter-spacing:0;
-               font-size:13px; color:var(--text); }
+               font-size:calc(13px * var(--font)); color:var(--text); }
   #wave-box { position:relative; height:130px; }
   #wave-canvas { position:absolute; inset:0; width:100%; height:100%; }
   .hidden { display:none !important; }
@@ -1030,19 +1045,19 @@ PAGE = r"""<!DOCTYPE html>
   /* question before Seek is switched on: lies over the waveform, nothing moves and nothing is blocked */
   #seek-ask { position:absolute; left:0; right:0; bottom:calc(100% + 12px); z-index:6; padding:14px 16px;
               border:2px solid var(--seek); border-radius:8px; background:var(--raised); color:var(--text);
-              font-size:15px; line-height:21px; box-shadow:0 6px 20px rgba(0,0,0,.45); }
+              font-size:calc(15px * var(--font)); line-height:21px; box-shadow:0 6px 20px rgba(0,0,0,.45); }
   #seek-ask .buttons-row { display:flex; justify-content:flex-end; gap:10px; margin-top:12px; }
   #seek-yes { background:var(--seek-bg); color:var(--on-text); border-color:var(--seek); }
   .toolbar { position:relative; margin-top:12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .toolbar .spacer { flex:1; }
   .tbtn { height:40px; min-width:52px; padding:0 14px; border-radius:8px; border:1px solid var(--line);
-          background:var(--raised); color:var(--header); font-size:15px; display:flex; align-items:center;
+          background:var(--raised); color:var(--header); font-size:calc(15px * var(--font)); display:flex; align-items:center;
           justify-content:center; cursor:pointer; user-select:none; -webkit-user-select:none;
           touch-action:manipulation; }
   .tbtn.on { background:var(--on); color:var(--on-text); border-color:var(--on-edge); }
   .tbtn:active { filter:brightness(var(--press)); }
   #t-theme svg.icon { width:26px; height:26px; stroke-width:1.4; margin:-4px 0; }
-  #t-scale { min-width:52px; text-align:center; color:var(--header); font-size:14px;
+  #t-scale { min-width:52px; text-align:center; color:var(--header); font-size:calc(14px * var(--font));
              font-variant-numeric:tabular-nums; }
   .tbtn.seek.on { background:var(--seek-bg); color:var(--on-text); border-color:var(--seek); }
   .wave.seek-on { border-color:var(--seek); box-shadow:0 0 0 1px var(--seek); }
@@ -1061,7 +1076,7 @@ PAGE = r"""<!DOCTYPE html>
   #login-msg { min-height:22px; font-size:15px; line-height:22px; text-align:center; color:var(--red); }
   #wave-msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
               padding:0 16px; text-align:center; overflow-wrap:anywhere;
-              color:var(--header); font-size:18px; pointer-events:none; }
+              color:var(--header); font-size:calc(18px * var(--font)); pointer-events:none; }
 </style></head>
 <body><div id="app">
   <div id="ws-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Workspace:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div>
@@ -1075,6 +1090,7 @@ PAGE = r"""<!DOCTYPE html>
   <div id="toast" class="hidden"></div>
   <div class="info"><div id="list-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Cue List:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div><div id="clock"></div><div id="total"></div></div>
   <div id="readonly">View only: QLab does not allow this remote to control the show. Start it with another passcode.</div>
+  <div id="middle">
   <div id="list-box">
   <div class="list" id="list">
     <div class="cols head"><div></div><div></div><div></div>
@@ -1084,6 +1100,7 @@ PAGE = r"""<!DOCTYPE html>
   <div id="lost"><div><div id="lost-text"></div><div id="lost-sub"></div></div></div>
   </div>
   <div class="notes" id="notes-panel"><div class="title">Notes</div><div id="notes"></div></div>
+  </div>
   <div class="wave" id="wave-panel">
     <div class="title"><span id="wave-name">Waveform</span><span><span id="seek-badge">SEEK&nbsp;&nbsp;</span><span id="wave-time"></span></span></div>
     <div id="wave-box"><canvas id="wave-canvas"></canvas><div id="wave-msg"></div></div>
@@ -1155,15 +1172,32 @@ function typeIcon(type) {
   const body = TYPES[String(type).toLowerCase().replace(/[^a-z]/g, "")] || '<circle cx="12" cy="12" r="6"/>';
   return '<svg class="icon" viewBox="0 0 24 24">' + body + '</svg>';
 }
-const COLORS = { red:"#d0342c", orange:"#e8862a", green:"#3cb44b", blue:"#2f6fd6", purple:"#8e4fd0" };
+// QLab's cue colours. Keys: QLab's name in lower case, letters only ("hot pink" -> "hotpink").
+const COLORS = {
+  avocado:"#568202", bastardamber:"#ffc8b4", berry:"#6e1a4d", bisque:"#ffe5c4", blue:"#415ad9",
+  canary:"#ffd34a", celadon:"#abe1af", cerulean:"#007ba7", chartreuse:"#dfff00", chestnut:"#5a2407",
+  chocolate:"#563325", conch:"#ffaf86", coral:"#ff7e4f", crimson:"#a40122", cyan:"#1ae5e5", ecru:"#c2b180",
+  edgecombgray:"#dbd4c5", forest:"#11531c", fuchsia:"#ff40ff", fulvous:"#e48500", glaucous:"#5e7fb2",
+  gray:"#8f8a99", green:"#00cc22", hotpink:"#ff0080", indigo:"#5a5499", lavender:"#d78ee4", lilac:"#c39ec3",
+  lucasblue:"#002e58", magenta:"#c70080", maize:"#f7e85c", marigold:"#ffa108", mauve:"#dfb0ff",
+  midnight:"#1a1e80", mustard:"#a48500", ochre:"#cc7722", olive:"#808000", orange:"#ff9500",
+  peach:"#ff8253", periwinkle:"#796aff", plum:"#3b003f", puce:"#cc8899", purple:"#9500b3", red:"#fc363b",
+  royalpurple:"#381553", rufous:"#a81c07", sage:"#bcb88a", scarlet:"#fd2635", seafoamgreen:"#c3e2be",
+  skyblue:"#87c2e8", taupe:"#b28a6c", verdigris:"#44b3ae", vermilion:"#e34334", viridian:"#41816c",
+  wenge:"#645451", yellow:"#f7e519"
+};
+function cueColor(name) {              // null = no colour; a name that is not known here gets a grey mark
+  const key = String(name || "none").toLowerCase().replace(/[^a-z]/g, "");
+  return key === "none" ? null : COLORS[key] || "#8f8a99";
+}
 
 function two(v) { return String(v).padStart(2, "0"); }
-// QLab style: mm:ss.cc
+// QLab style: mm:ss.cc, from one hour on h:mm:ss.cc
 function fmt(s) {
   if (typeof s !== "number" || isNaN(s)) return "";
-  const neg = s < 0; s = Math.abs(s);
-  const m = Math.floor(s / 60), r = s - m * 60;
-  return (neg ? "-" : "") + two(m) + ":" + (r < 10 ? "0" : "") + r.toFixed(2);
+  const c = Math.round(Math.abs(s) * 100);       // whole hundredths, so nothing is rounded up to 60 seconds
+  const h = Math.floor(c / 360000), m = Math.floor(c / 6000) % 60;
+  return (s < 0 ? "-" : "") + (h ? h + ":" : "") + two(m) + ":" + two(Math.floor(c / 100) % 60) + "." + two(c % 100);
 }
 function fmtTotal(s) {
   return Math.floor(s / 3600) + ":" + two(Math.floor((s % 3600) / 60)) + ":" + two(Math.floor(s % 60));
@@ -1385,10 +1419,10 @@ function render(st, at = performance.now()) {
     const c = now.get(l.id), part = c && l.of ? c[l.of] : c, e = part && part.elapsed;
     if (typeof e === "number") { l.elapsed = e; showRowTime(l, l.moving && lost === null ? e + (performance.now() - at) / 1000 : e); }
   }
+  const notes = document.getElementById("notes");
+  if (notes.textContent !== (st.notes || "")) { notes.textContent = st.notes || ""; notes.scrollTop = 0; focusId = null; }      // the list may have less room now
   const focus = [...sel][0];
   if (!held && focus !== focusId) { focusId = focus; if (focus) scrollToCue(focus); }
-  const notes = document.getElementById("notes");
-  if (notes.textContent !== (st.notes || "")) { notes.textContent = st.notes || ""; notes.scrollTop = 0; }
   rowById = new Map(st.rows.map(c => [c.id, c]));
   if (Date.now() - pendingAt < 600 && rowById.has(pendingSel)) updateWave(rowById.get(pendingSel));
   else updateWave(st.sel);
@@ -1468,7 +1502,11 @@ function buildRows(st, sel, groups, inside) {
       fold.innerHTML = SVG.fold;
       r.append(fold);
     }
-    if (COLORS[c.color]) { const sw = el("div", "swatch"); sw.style.background = COLORS[c.color]; r.append(sw); }
+    const color = cueColor(c.color);
+    if (color) {
+      const sw = el("div", "swatch"); sw.style.background = color; r.append(sw);
+      r.classList.add("tinted"); r.style.setProperty("--tint", color + "38");      // 22% opacity
+    }
     const into = kidsOf.get(c.parent) || frag;
     if (isGroup) {
       const g = el("div", "group"), kids = el("div", "kids");
@@ -1480,8 +1518,8 @@ function buildRows(st, sel, groups, inside) {
   if (!st.rows.length) { const e = el("div", "empty"); e.textContent = st.connected ? "No cues" : ""; frag.append(e); }
   document.getElementById("rows").replaceChildren(frag);
   const list = document.getElementById("list");
-  list.classList.toggle("long", shown > 20);
-  list.classList.toggle("hours", st.rows.some(c => c.duration >= 6000));
+  document.getElementById("middle").style.setProperty("--rows", Math.max(shown, 1));
+  list.classList.toggle("hours", st.rows.some(c => Math.max(c.duration, c.preWait, c.postWait) >= 3599.995));
   document.getElementById("total").textContent = "Total " + fmtTotal(total);
 }
 
@@ -1657,12 +1695,25 @@ const systemLight = matchMedia("(prefers-color-scheme: light)");
 // theme: "light"/"dark" once chosen here, null = same as the system (also when that changes)
 function isLight() { return view.theme ? view.theme === "light" : systemLight.matches; }
 systemLight.addEventListener("change", () => applyView());
+// 1 where the zoom also scales text, else the factor that is missing. Measured, because it depends on
+// the browser: text of a known size is compared with a box, without and with the zoom.
+function fontFactor(app) {
+  const box = el("div"), text = el("span");
+  box.style.cssText = "position:absolute;visibility:hidden;left:0;top:0;width:300px;font-size:100px;white-space:nowrap";
+  text.textContent = "00000"; box.append(text); app.append(box);
+  const ratio = zoom => { app.style.zoom = zoom; return text.getBoundingClientRect().width / box.getBoundingClientRect().width; };
+  const f = ratio(1) / ratio(view.scale);
+  box.remove();
+  return Math.abs(f - 1) < 0.03 ? 1 : f;
+}
 function applyView() {
   const app = document.getElementById("app");
+  app.style.setProperty("--font", fontFactor(app));
   app.style.zoom = view.scale;
   app.style.setProperty("--zoom", view.scale);        // vw units ignore the zoom
   app.style.maxWidth = (MAX_WIDTH / view.scale) + "px";      // keep filling the screen width
   document.getElementById("notes-panel").classList.toggle("hidden", !view.notes);
+  document.getElementById("middle").classList.toggle("no-notes", !view.notes);
   document.getElementById("wave-panel").classList.toggle("hidden", !view.wave);
   document.getElementById("t-notes").classList.toggle("on", view.notes);
   document.getElementById("t-wave").classList.toggle("on", view.wave);
@@ -1681,6 +1732,9 @@ function applyWidth() {
   document.getElementById("list").classList.toggle("wide", wide);
   document.getElementById("list").classList.toggle("narrow", narrow);
   document.getElementById("app").classList.toggle("small", narrow);
+  // not in vh: Safari and Chrome disagree on what the zoom does to it
+  document.getElementById("app").style.height = (window.innerHeight / view.scale) + "px";
+  focusId = null;                     // the list may be lower now: bring the selected cue into view again
 }
 window.addEventListener("resize", applyWidth);
 function onTap(id, fn) { document.getElementById(id).addEventListener("click", fn); }
