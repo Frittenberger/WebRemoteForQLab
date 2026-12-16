@@ -43,6 +43,10 @@ python3 WebRemoteForQLab.py --host 0.0.0.0 --web-passcode <passcode>
 ```
 
 Each browser then has to log in once, and again after the script is restarted.
+To skip this, open the page with the passcode in the address and bookmark it:
+`http://<IP of the Mac>:8080/?passcode=<passcode>`. The terminal shows this link at
+the start. Anyone who has the link can control the show.
+
 This passcode is separate from the one in QLab. The connection is not encrypted,
 so still use a network you trust.
 
@@ -64,6 +68,8 @@ Other options: `--port` (web page port, default 8080), `--qlab-host` and
 - The bar at the bottom also shows or hides notes and waveform, switches between
   dark and light mode and changes the page size. On a wide page or at a smaller
   size, pre-wait and post-wait get their own columns.
+- Tap the arrow next to Duration, Pre-wait or Post-wait to switch between elapsed
+  (>) and remaining (<) time, as in QLab.
 - Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
 
 <img src="docs/screenshot-compact.png" alt="Compact view at 80% with a folded group, the workspace menu, pre-wait and post-wait columns, notes hidden and Seek switched on" width="600">

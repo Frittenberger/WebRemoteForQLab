@@ -17,6 +17,7 @@ Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
 If the QLab workspace has an OSC passcode, pass it with --passcode 1234
 (each connection logs in with /connect <passcode>).
 --web-passcode <passcode> is separate: the web page then asks for it before it shows or does anything.
+A link with ?passcode=<passcode> logs in by itself.
 
 QLab has no OSC query for waveforms, so the waveform is read from the cue's media
 file (path from /cue_id/<id>/fileTarget). Files are decoded in memory with macOS's
@@ -56,7 +57,7 @@ import time
 import webbrowser
 from array import array
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 STATIC_EVERY = 10          # refresh each cue's name/duration/... every N sweeps
 SWEEP_PAUSE = 0.1          # seconds between sweeps
@@ -307,7 +308,7 @@ def flatten(cues, out, parent=None):
     return out
 
 
-EMPTY_STATE = {"connected": False, "loading": False, "error": "", "playheadId": None, "selectedIds": [], "notes": "",
+EMPTY_STATE = {"connected": False, "loading": False, "error": "", "playheadId": None, "selectedIds": [], "notes": "", "notesKey": "",
                "rows": [], "sel": None, "lists": [], "listId": None, "readOnly": False}
 
 
@@ -332,6 +333,7 @@ class Poller(threading.Thread):
         self.media_lock = threading.Lock()
         self.loaded = {}     # uniqueID -> loaded_at() of the cues that are loaded at a time
         self.selected = []   # selected cues of the last sweep
+        self.all_notes = {"key": "", "notes": []}      # the different notes in the list, see GET /notes
         self.sweeps = 0
 
     def data(self, address):
@@ -365,7 +367,11 @@ class Poller(threading.Thread):
             # a tenth of the list per sweep, so no single sweep takes long
             refresh = cid not in self.static or (i + self.sweeps) % STATIC_EVERY == 0
             if refresh:
+                cue_notes = self.data(f"/cue_id/{cid}/notes")
+                if cue_notes is None:        # a lost reply must not change the size of the notes panel
+                    cue_notes = self.static.get(cid, {}).get("notes", "")
                 self.static[cid] = {
+                    "notes": cue_notes,
                     "name": self.data(f"/cue_id/{cid}/displayName") or c.get("listName") or "",
                     "duration": self.data(f"/cue_id/{cid}/duration"),
                     "broken": self.data(f"/cue_id/{cid}/isBroken") is True,   # e.g. missing media file
@@ -419,9 +425,12 @@ class Poller(threading.Thread):
         selected = [s.get("uniqueID") for s in (self.data("/selectedCues") or [])]
         self.selected = selected
         notes = self.data("/cue/selected/notes") or ""
+        texts = sorted({self.static[c["uniqueID"]]["notes"] for c in cues} - {""})
+        all_notes = {"key": format(hash(tuple(texts)), "x"), "notes": texts}
         sel = self.selected_info(selected[0], rows, self.sweeps % STATIC_EVERY == 1) if selected else None
         with self.state_lock:
             self.read_at = read_at
+            self.all_notes = all_notes
             self.state = {"lists": [{"id": l["uniqueID"], "name": l.get("listName") or l.get("name") or "",
                                      "active": bool(active) and any(c["uniqueID"] in active for c in
                                                                     flatten(l.get("cues") or [], []))}
@@ -429,6 +438,7 @@ class Poller(threading.Thread):
                           "listId": shown["uniqueID"] if shown else None,
                           "readOnly": not self.qlab.can_control, "connected": True, "loading": False, "error": "",
                           "playheadId": playhead_id, "selectedIds": selected, "notes": notes,
+                          "notesKey": all_notes["key"],
                           "rows": rows, "sel": sel}
 
     def loaded_at(self, cid):
@@ -929,17 +939,15 @@ PAGE = r"""<!DOCTYPE html>
   /* cue list, styled after QLab's main list */
   /* Each row is its own grid (as in v6 - selecting by tap works on the iPad).
      The duration column is sized in "ch" (width of one digit of the current font), so it always
-     fits "00:00.00  -00:00.00" whatever the page size or the iPad's minimum font size (dots,
-     colons and spaces are narrower than 1ch); the name column gives way, never the times.
-     .hours: a time of one hour or more. .narrow: running cues show the remaining time only. */
+     fits "00:00.00" whatever the page size or the iPad's minimum font size (dots and colons
+     are narrower than 1ch); the name column gives way, never the times.
+     .hours: a time of one hour or more. */
   .list { border:1px solid var(--line); border-radius:6px; overflow:hidden; background:var(--row-b);
-          position:relative; --dur:calc(16ch + 20px); --w:0px; }
-  .list.hours { --dur:calc(20ch + 20px); }
-  .list.narrow { --dur:calc(8ch + 20px); }
-  .list.narrow.hours { --dur:calc(11ch + 20px); }
+          position:relative; --dur:calc(8ch + 24px); --w:0px; }
+  .list.hours { --dur:calc(10ch + 24px); }
   /* .wide: room for the columns with the pre-wait and post-wait */
   .list.wide { --w:calc(8ch + 24px); }
-  .list.wide.hours { --w:calc(11ch + 24px); }
+  .list.wide.hours { --w:calc(10ch + 24px); }
   .w-col { display:none !important; }
   .list.wide .w-col { display:flex !important; }
   .list.wide .cols { grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--w) var(--dur) var(--w) 38px; }
@@ -951,7 +959,11 @@ PAGE = r"""<!DOCTYPE html>
   .head > div { font-size:calc(13px * var(--font)); padding:0 6px; border-left:1px solid var(--line); height:100%; display:flex; align-items:center; }
   .head > div:nth-child(-n+3) { border-left:none; }
   .head .c-num { justify-content:center; }
-  .head .c-dur { justify-content:flex-end; }
+  /* a tap switches the column between elapsed and remaining time, with the arrows QLab uses for it */
+  .head .c-dur { justify-content:center; gap:5px; cursor:pointer; white-space:nowrap; user-select:none;
+                 -webkit-user-select:none; touch-action:manipulation; }
+  .head .c-dur svg { flex:none; width:11px; height:11px; stroke-width:5; color:var(--text); }
+  .head .c-dur.left svg { transform:scaleX(-1); }
   .row { scroll-margin:58px 0 30px; height:30px; font-size:calc(14px * var(--font)); position:relative; cursor:pointer; user-select:none;
          -webkit-user-select:none; touch-action:manipulation; }
   .row { background:var(--row-b); }
@@ -968,7 +980,7 @@ PAGE = r"""<!DOCTYPE html>
   .c-name, .head > .c-name { padding:0 calc(8px + 4px * var(--i, 0)) 0 36px;
            text-overflow:ellipsis; }   /* left: room for the fold arrow, right: for the group frames */
   .c-dur { position:relative; height:24px; margin-right:6px; display:flex; align-items:center;
-           justify-content:flex-end; padding-right:8px; font-size:calc(13px * var(--font)); font-variant-numeric:tabular-nums;
+           justify-content:center; font-size:calc(13px * var(--font)); font-variant-numeric:tabular-nums;
            border:1px solid transparent; border-radius:3px; }
   .c-dur .bar { position:absolute; left:0; top:0; bottom:0; width:0; background:var(--bar); }
   .c-dur span { position:relative; white-space:pre; }
@@ -1026,7 +1038,11 @@ PAGE = r"""<!DOCTYPE html>
   .notes .title, .wave .title { flex:none; height:26px; padding:0 10px; display:flex; align-items:center; font-size:calc(12px * var(--font));
                   color:var(--header); border-bottom:1px solid var(--line); background:var(--raised);
                   text-transform:uppercase; letter-spacing:.6px; }
-  #notes { padding:8px 10px; min-height:60px; overflow-y:auto; font-size:calc(14px * var(--font));
+  /* The panel is as high as the longest notes in the cue list need (fitNotes), so it stays the same for every cue */
+  .notes { position:relative; }
+  #notes { min-height:60px; overflow-y:auto; }
+  .notes-probe { position:absolute; left:0; right:0; top:0; visibility:hidden; }
+  #notes, .notes-probe div { padding:8px 10px; font-size:calc(14px * var(--font));
            line-height:22px; white-space:pre-wrap; overflow-wrap:anywhere; }
 
   /* waveform of the selected cue */
@@ -1094,7 +1110,7 @@ PAGE = r"""<!DOCTYPE html>
   <div id="list-box">
   <div class="list" id="list">
     <div class="cols head"><div></div><div></div><div></div>
-      <div class="c-num">Number</div><div class="c-name">Name</div><div class="c-dur w-col">Pre-wait</div><div class="c-dur">Duration</div><div class="c-dur w-col">Post-wait</div><div class="c-auto" title="Continue mode"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.5"/><path d="M12 6.5V22M6 16l6 6 6-6"/></svg></div></div>
+      <div class="c-num">Number</div><div class="c-name">Name</div><div class="c-dur w-col" id="h-pre">Pre-wait<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur" id="h-dur">Duration<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur w-col" id="h-post">Post-wait<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-auto" title="Continue mode"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.5"/><path d="M12 6.5V22M6 16l6 6 6-6"/></svg></div></div>
     <div id="rows"></div>
   </div>
   <div id="lost"><div><div id="lost-text"></div><div id="lost-sub"></div></div></div>
@@ -1129,7 +1145,7 @@ PAGE = r"""<!DOCTYPE html>
 const SVG = {
   run:   '<svg class="icon" viewBox="0 0 24 24" style="fill:currentColor;stroke:none"><path d="M6 4l14 8-14 8z"/></svg>',
   pause: '<svg class="icon" viewBox="0 0 24 24" style="fill:currentColor;stroke:none"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg>',
-  wait:  '<svg class="icon" viewBox="0 0 24 24"><path d="M7 3h10M7 21h10M8 3c0 5 8 6 8 9s-8 4-8 9M16 3c0 5-8 6-8 9s8 4 8 9"/></svg>',
+  wait:  '<svg class="icon" viewBox="0 0 24 24"><path d="M5 3h14M5 21h14M7 3v3.5l5 5.5 5-5.5V3M7 21v-3.5l5-5.5 5 5.5V21"/></svg>',
   panic: '<svg class="icon" viewBox="0 0 24 24" style="stroke-width:2.6"><circle cx="12" cy="12" r="8.5" opacity=".3"/><path d="M12 3.5a8.5 8.5 0 0 1 8.5 8.5"/></svg>',
   fold:  '<svg class="icon" viewBox="0 0 24 24" style="stroke-width:2.4"><path d="M9 5l7 7-7 7"/></svg>',
   broken:'<svg class="icon" viewBox="0 0 24 24" style="stroke-width:1.8"><path d="M5 5l14 14M19 5L5 19"/></svg>',
@@ -1153,7 +1169,7 @@ const TYPES = {
   network: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5V12M5 16.5V12h14v4.5"/>',
   midi:    '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M9 13v6M15 13v6"/><path d="M9 5v8M15 5v8" stroke-width="3.6" stroke-linecap="butt"/>',   // piano keys
   midifile:'<path d="M5 2.5h9l5 5v14H5zM14 2.5v5h5"/><circle cx="10.2" cy="16.5" r="1.8"/><path d="M12 16.5V10.5l3 1.2"/>',
-  timecode:'<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10v4M9 10v4M15 10v4M18 10v4M12 10.5v.01M12 13.5v.01"/>',  // digits
+  timecode:'<circle cx="12" cy="12" r="9"/><path d="M12 6.5V12l3.8 2.3"/>',                 // clock
   start:   '<path d="M7 4.5l12 7.5-12 7.5z"/>',
   stop:    '<rect x="5" y="5" width="14" height="14" rx="1"/>',
   pause:   '<rect x="5.5" y="4.5" width="4.5" height="15" rx="1"/><rect x="14" y="4.5" width="4.5" height="15" rx="1"/>',
@@ -1164,7 +1180,7 @@ const TYPES = {
   target:  '<circle cx="12" cy="12" r="6.5"/><path d="M12 2v6M12 16v6M2 12h6M16 12h6"/>',    // crosshair
   arm:     '<rect x="2" y="6.5" width="20" height="11" rx="5.5"/><circle cx="16.5" cy="12" r="2.6" fill="currentColor"/>',   // switch on
   disarm:  '<rect x="2" y="6.5" width="20" height="11" rx="5.5"/><circle cx="7.5" cy="12" r="2.6"/>',                        // switch off
-  wait:    '<circle cx="12" cy="12" r="9"/><path d="M12 6.5V12l3.8 2.3"/>',
+  wait:    '<path d="M5 3h14M5 21h14M7 3v3.5l5 5.5 5-5.5V3M7 21v-3.5l5-5.5 5 5.5V21"/>', // hourglass, as in the status column
   memo:    '<path d="M4 3.5h16v11l-6 6H4zM20 14.5h-6v6M8 8h8M8 12h5"/>',                     // sticky note
   script:  '<path d="M7.5 7L2.5 12l5 5M16.5 7l5 5-5 5M13.8 5l-3.6 14"/>',
 };
@@ -1248,16 +1264,29 @@ function showLogin(on) {
   document.getElementById("login-msg").textContent = code.value = "";
   if (on) code.focus(); else code.blur();
 }
+// "" = logged in: the next poll gets an answer and closes the login
+async function login(code) {
+  try {
+    const res = await fetch("/login", {method: "POST", body: code});
+    return res.ok ? "" : await res.text();
+  } catch (e) { return "No connection to the Mac"; }
+}
+// ?passcode=... in the page's address logs in without asking. It stays there, so a bookmark or Home
+// Screen icon keeps it. Tried once each time the login is needed: an old link must not use up the tries.
+const linkCode = new URLSearchParams(location.search).get("passcode");
+let linkLogin = linkCode ? "ready" : "used";      // "ready", "busy" or "used"
+async function loginByLink() {
+  linkLogin = "busy";
+  const problem = await login(linkCode);
+  linkLogin = "used";
+  if (problem) { showLogin(true); document.getElementById("login-msg").textContent = problem; }
+}
 document.getElementById("login-form").addEventListener("submit", async ev => {
   ev.preventDefault();
   const code = document.getElementById("login-code"), msg = document.getElementById("login-msg");
   msg.textContent = "";
-  try {
-    const res = await fetch("/login", {method: "POST", body: code.value});
-    if (res.ok) return;                  // the next poll gets an answer and closes the login
-    msg.textContent = await res.text();
-    code.select();
-  } catch (e) { msg.textContent = "No connection to the Mac"; }
+  msg.textContent = await login(code.value);
+  if (msg.textContent) code.select();
 });
 
 // ---------------------------------------------------------------- connection lost
@@ -1357,7 +1386,7 @@ let liveRows = [], stateAt = 0;       // running/paused rows, updated every fram
 let lastState = null;
 let rowsKey = null;                   // what the rows on screen were built from; null = build again
 let wide = false;                     // much width: own columns for the pre-wait and post-wait
-let narrow = false;                   // little width: running cues show the remaining time only
+let narrow = false;                   // little width: smaller buttons and labels
 let press = null;                     // finger on a row that may become a tap
 let focusId = null;                   // cue the list was last scrolled to
 // Scroll the list (not the page) so that this cue, or the folded group hiding it, is visible.
@@ -1420,7 +1449,8 @@ function render(st, at = performance.now()) {
     if (typeof e === "number") { l.elapsed = e; showRowTime(l, l.moving && lost === null ? e + (performance.now() - at) / 1000 : e); }
   }
   const notes = document.getElementById("notes");
-  if (notes.textContent !== (st.notes || "")) { notes.textContent = st.notes || ""; notes.scrollTop = 0; focusId = null; }      // the list may have less room now
+  if (notes.textContent !== (st.notes || "")) { notes.textContent = st.notes || ""; notes.scrollTop = 0; }
+  if (st.connected && st.notesKey !== notesKey) loadNotes();
   const focus = [...sel][0];
   if (!held && focus !== focusId) { focusId = focus; if (focus) scrollToCue(focus); }
   rowById = new Map(st.rows.map(c => [c.id, c]));
@@ -1428,6 +1458,29 @@ function render(st, at = performance.now()) {
   else updateWave(st.sel);
   wRecvAt = at;
   prefetchWaves();
+}
+
+// All notes of the cue list, only to find out how much room the longest ones need
+let notesKey = null, allNotes = [], notesLoading = false;
+async function loadNotes() {
+  if (notesLoading) return;
+  notesLoading = true;
+  const asked = ws;
+  try {
+    const res = await fetch(api("/notes"), {cache: "no-store"});
+    const d = res.ok ? await res.json() : null;
+    if (d && asked === ws) { notesKey = d.key; allNotes = d.notes; fitNotes(); }
+  } catch (e) {}                      // the next poll tries again
+  notesLoading = false;
+}
+function fitNotes() {
+  if (!view.notes) return;
+  const probe = el("div", "notes-probe"), notes = document.getElementById("notes");
+  for (const text of allNotes) { const d = el("div"); d.textContent = text; probe.append(d); }
+  document.getElementById("notes-panel").append(probe);
+  const height = Math.max(60, ...[...probe.children].map(d => d.offsetHeight)) + "px";
+  probe.remove();
+  if (notes.style.height !== height) { notes.style.height = height; focusId = null; }      // the list may be lower now
 }
 
 function buildRows(st, sel, groups, inside) {
@@ -1473,8 +1526,7 @@ function buildRows(st, sel, groups, inside) {
     const elapsed = typeof c.elapsed === "number" ? c.elapsed : 0;
     if (c.wait && !wide) {
       durEl.classList.add("wait");
-      const live = {id: c.id, of: "wait", txt, bar, elapsed: c.wait.elapsed, dur: c.wait.duration, moving: !c.paused,
-                    label: c.wait.kind === "pre" ? "Pre" : "Post"};
+      const live = {id: c.id, of: "wait", txt, bar, elapsed: c.wait.elapsed, dur: c.wait.duration, moving: !c.paused};
       liveRows.push(live); showRowTime(live, live.elapsed);
     } else if ((c.running || c.paused) && !c.wait && dur && dur > 0) {
       const live = {id: c.id, txt, bar, elapsed, dur, moving: c.running && !c.paused};
@@ -1482,7 +1534,7 @@ function buildRows(st, sel, groups, inside) {
     } else if (c.loaded && c.loaded.action > 0 && dur > 0) {
       durEl.classList.add("loaded"); showRowTime({txt, bar, dur}, c.loaded.action);
     } else if (c.loaded && !wide && c.preWait > 0 && c.loaded.pre < c.preWait) {
-      durEl.classList.add("loaded"); showRowTime({txt, bar, dur: c.preWait, label: "Pre"}, c.loaded.pre);
+      durEl.classList.add("loaded"); showRowTime({txt, bar, dur: c.preWait}, c.loaded.pre);
     } else {
       txt.textContent = fmt(dur);
     }
@@ -1529,21 +1581,20 @@ function waitCell(c, of, length, runs) {
   cell.append(bar, txt);
   if (runs) {
     cell.classList.add("wait");
-    const live = {id: c.id, of, txt, bar, elapsed: c[of].elapsed, dur: c[of].duration, moving: !c.paused, left: true};
+    const live = {id: c.id, of, txt, bar, elapsed: c[of].elapsed, dur: c[of].duration, moving: !c.paused, col: of === "wait" ? "pre" : "post"};
     liveRows.push(live); showRowTime(live, live.elapsed);
   } else if (length > 0) {
     const gone = c.loaded ? c.loaded[of === "wait" ? "pre" : "post"] : 0;
-    if (gone > 0) { cell.classList.add("loaded"); showRowTime({txt, bar, dur: length, left: true}, gone); }
+    if (gone > 0) { cell.classList.add("loaded"); showRowTime({txt, bar, dur: length, col: of === "wait" ? "pre" : "post"}, gone); }
     if (!(gone > 0 && gone < length)) txt.textContent = fmt(length);      // all gone: full bar and the length
   }
   return cell;
 }
 
+// live.col: column whose elapsed/remaining setting counts. Waits without a column of their own follow Duration.
 function showRowTime(live, e) {
   e = Math.min(e, live.dur);
-  if (live.left) live.txt.textContent = "-" + fmt(Math.max(live.dur - e, 0));
-  else if (live.label) live.txt.textContent = (narrow ? "" : live.label + "-wait  ") + "-" + fmt(Math.max(live.dur - e, 0));
-  else if (live.txt) live.txt.textContent = (narrow ? "-" : fmt(e) + "  -") + fmt(Math.max(live.dur - e, 0));
+  if (live.txt) live.txt.textContent = fmt(view.remaining[live.col || "dur"] ? live.dur - e : e);
   live.bar.style.width = (e / live.dur * 100) + "%";
 }
 // same interpolation as the waveform playhead: last reported time + time since it arrived
@@ -1688,7 +1739,7 @@ document.getElementById("wave-canvas").addEventListener("pointerdown", ev => {
 // sun and moon, divided by a diagonal line
 document.getElementById("t-theme").innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M21 3L3 21"/><circle cx="6.5" cy="6.5" r="2.2"/><path d="M6.5 1.5v1.3M6.5 10.2v1.3M1.5 6.5h1.3M10.2 6.5h1.3M3 3l.9.9M9.1 9.1l.9.9M3 10l.9-.9M9.1 3.9L10 3"/><path d="M22 17.9A4.5 4.5 0 1 1 17.1 13a3.5 3.5 0 0 0 4.9 4.9z"/></svg>';
 let waveColors = {};                  // the canvas cannot use CSS variables itself
-const view = Object.assign({notes: true, wave: true, scale: 1, theme: null},
+const view = Object.assign({notes: true, wave: true, scale: 1, theme: null, remaining: {pre: false, dur: false, post: false}},
                            JSON.parse(localStorage.getItem("qlabRemoteView") || "{}"));
 const MAX_WIDTH = 1000, WIDE = 900;
 const systemLight = matchMedia("(prefers-color-scheme: light)");
@@ -1717,6 +1768,11 @@ function applyView() {
   document.getElementById("wave-panel").classList.toggle("hidden", !view.wave);
   document.getElementById("t-notes").classList.toggle("on", view.notes);
   document.getElementById("t-wave").classList.toggle("on", view.wave);
+  for (const col of ["pre", "dur", "post"]) {
+    const h = document.getElementById("h-" + col);
+    h.classList.toggle("left", view.remaining[col]);
+    h.title = "Running cues: " + (view.remaining[col] ? "remaining" : "elapsed") + " time. Click to switch";
+  }
   document.getElementById("t-scale").textContent = Math.round(view.scale * 100) + "%";
   document.documentElement.classList.toggle("light", isLight());
   document.getElementById("t-theme").title = "Switch to " + (isLight() ? "dark" : "light") + " mode";
@@ -1734,6 +1790,7 @@ function applyWidth() {
   document.getElementById("app").classList.toggle("small", narrow);
   // not in vh: Safari and Chrome disagree on what the zoom does to it
   document.getElementById("app").style.height = (window.innerHeight / view.scale) + "px";
+  fitNotes();
   focusId = null;                     // the list may be lower now: bring the selected cue into view again
 }
 window.addEventListener("resize", applyWidth);
@@ -1744,6 +1801,11 @@ onTap("t-theme", () => {
   const next = isLight() ? "dark" : "light";
   view.theme = next === (systemLight.matches ? "light" : "dark") ? null : next;
   applyView();
+});
+for (const col of ["pre", "dur", "post"]) onTap("h-" + col, () => {
+  view.remaining[col] = !view.remaining[col]; applyView();
+  rowsKey = null;                     // also the cues that are only loaded at a time, with the next poll
+  if (lost !== null) for (const l of liveRows) showRowTime(l, l.elapsed);
 });
 onTap("t-smaller", () => { view.scale = Math.max(0.5, Math.round((view.scale - 0.1) * 10) / 10); applyView(); });
 onTap("t-bigger", () => { view.scale = Math.min(1.5, Math.round((view.scale + 0.1) * 10) / 10); applyView(); });
@@ -1765,8 +1827,12 @@ async function poll() {
   } catch (e) {}
   clearTimeout(timer);
   setTimeout(poll, locked ? 500 : 200);
-  if (locked) showLogin(true); else if (st) showLogin(false);
-  if (!st) {
+  if (st) { showLogin(false); if (linkCode) linkLogin = "ready"; }
+  if (locked && linkLogin !== "used") {
+    setLost("Logging in ...", true);
+    if (linkLogin === "ready") await loginByLink();
+  } else if (!st) {
+    if (locked) showLogin(true);
     setLost("No connection to the Mac");
     panicking = false; showPanic();
   } else if (asked === ws) {          // else: the user switched in the meantime
@@ -1985,6 +2051,10 @@ def make_handler(hub, waveforms, login):
             elif path == "/state":
                 state = dict(hub.state(query.get("ws")), now=time.monotonic())
                 self._send(200, json.dumps(state).encode("utf-8"), "application/json")
+            elif path == "/notes":
+                w = hub.get(query.get("ws"))
+                body = json.dumps(w.poller.all_notes if w else {"key": "", "notes": []}).encode("utf-8")
+                self._send(200, body, "application/json")
             elif path.startswith("/waveform/"):
                 w = hub.get(query.get("ws"))
                 media = w.poller.media_of(name) if w and CUE_ID_RE.fullmatch(name) else None
@@ -2188,6 +2258,11 @@ def main():
               f"(add --web-passcode <passcode> to protect the page),\n"
               f"then open http://{lan_address() or '<IP of this Mac>'}:{args.port} there.\n"
               f"All options: --help. Stop with Ctrl+C.", flush=True)
+    if args.web_passcode is not None:
+        query = "/?passcode=" + quote(os.fsencode(args.web_passcode), safe="")
+        url += query
+        address = lan_address() or "<IP of this Mac>" if args.host == "0.0.0.0" else args.host
+        print(f"Link that logs in by itself: http://{address}:{args.port}{query}", flush=True)
     if not args.no_browser:                  # the server is already listening, so the page will load
         threading.Thread(target=open_browser, args=(url,), daemon=True).start()
     threading.Thread(target=report_qlab, args=(args,), daemon=True).start()
