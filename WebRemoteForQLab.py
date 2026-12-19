@@ -15,7 +15,8 @@ browser controls the one chosen there, independently of other browsers.
 Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
 
 If the QLab workspace has an OSC passcode, pass it with --passcode 1234
-(each connection logs in with /connect <passcode>).
+(each connection logs in with /connect <passcode>). Without it, the page asks for it when QLab
+needs one, and the passcode then counts for that workspace until the script stops.
 --web-passcode <passcode> is separate: the web page then asks for it before it shows or does anything.
 A link with ?passcode=<passcode> logs in by itself.
 
@@ -191,8 +192,8 @@ class QLabConnection:
                         if result.startswith("ok"):
                             self.can_control = ":" not in result or "control" in result
                             return
-                        raise PasscodeError("Wrong QLab passcode (--passcode)" if self.passcode else
-                                            "The workspace needs a passcode (--passcode)")
+                        raise PasscodeError("Wrong QLab passcode" if self.passcode else
+                                            "This workspace needs its QLab passcode")
                 self._read_frames()
             raise ConnectionError("QLab did not answer /connect")
         except BaseException:
@@ -308,7 +309,7 @@ def flatten(cues, out, parent=None):
     return out
 
 
-EMPTY_STATE = {"connected": False, "loading": False, "error": "", "playheadId": None, "selectedIds": [], "notes": "", "notesKey": "",
+EMPTY_STATE = {"connected": False, "loading": False, "error": "", "playheadId": None, "selectedIds": [], "notes": "", "notesKey": "", "needsPasscode": False,
                "rows": [], "sel": None, "lists": [], "listId": None, "readOnly": False}
 
 
@@ -335,11 +336,12 @@ class Poller(threading.Thread):
         self.selected = []   # selected cues of the last sweep
         self.all_notes = {"key": "", "notes": []}      # the different notes in the list, see GET /notes
         self.sweeps = 0
+        self.wake = threading.Event()        # set: try again now (a passcode was entered)
 
     def data(self, address):
         reply = self.qlab.request(address)
         if reply and reply.get("status") == "denied":
-            raise PasscodeError("QLab denied access: the workspace needs a passcode (--passcode)")
+            raise PasscodeError("QLab denied access: this workspace needs its QLab passcode")
         if not reply or reply.get("status") != "ok":
             return None
         return reply.get("data")
@@ -524,8 +526,9 @@ class Poller(threading.Thread):
             except PasscodeError as e:
                 self.qlab.close()
                 with self.state_lock:
-                    self.state = dict(self.state, connected=False, loading=False, error=str(e))
-                time.sleep(2.0)
+                    self.state = dict(self.state, connected=False, loading=False, error=str(e), needsPasscode=True)
+                self.wake.wait(2.0)
+                self.wake.clear()
                 continue
             except (OSError, ConnectionError, ValueError):
                 self.qlab.close()
@@ -547,10 +550,24 @@ class Workspace:
     """An open QLab workspace some page is using: its poller and its connection for commands."""
 
     def __init__(self, hub, wid):
-        self.qlab = QLabConnection(hub.host, hub.port, hub.passcode, wid)
-        self.poller = Poller(QLabConnection(hub.host, hub.port, hub.passcode, wid), hub.waveforms)
+        passcode = hub.passcodes.get(wid, hub.passcode)
+        self.qlab = QLabConnection(hub.host, hub.port, passcode, wid)
+        self.poller = Poller(QLabConnection(hub.host, hub.port, passcode, wid), hub.waveforms)
         self.used = time.monotonic()
         self.poller.start()
+
+    def needs_passcode(self):
+        return bool(self.poller.snapshot().get("needsPasscode"))
+
+    def use_passcode(self, passcode):
+        """Log both connections in again with this passcode; every page shows "loading" until it works."""
+        for conn in (self.qlab, self.poller.qlab):
+            with conn.lock:
+                conn.passcode = passcode
+                conn.close()
+        with self.poller.state_lock:
+            self.poller.state = dict(self.poller.state, needsPasscode=False, loading=True, error="Loading workspace ...")
+        self.poller.wake.set()
 
     def close(self):
         self.poller.stopped = True
@@ -568,6 +585,8 @@ class Hub(threading.Thread):
         self.problem = ""    # why QLab is not reachable
         self.names = {}      # workspace ID -> name, in QLab's order
         self.active = {}     # workspace ID -> Workspace
+        self.passcodes = {}  # workspace ID -> QLab passcode entered in the page
+        self.unlocking = threading.Lock()      # one passcode at a time, see unlock()
 
     def run(self):
         qlab = QLabConnection(self.host, self.port)      # /workspaces needs no passcode
@@ -603,6 +622,36 @@ class Hub(threading.Thread):
                 self.active[wid] = Workspace(self, wid)
             self.active[wid].used = time.monotonic()
             return self.active[wid]
+
+    def unlock(self, wid, passcode):
+        """A QLab passcode entered in the page: None if it works now, else why not. One at a time: if
+        two people enter one, the second finds the workspace already unlocked and changes nothing,
+        so a wrong passcode never replaces a right one."""
+        with self.lock:              # no ID (page just opened): the workspace /state shows it
+            wid = wid or next(iter(self.names), "")
+        with self.unlocking:
+            w = self.get(wid)
+            if w is None:
+                return "This workspace is no longer open"
+            if not w.needs_passcode():
+                return None
+            test = QLabConnection(self.host, self.port, passcode, wid)
+            try:
+                reply = test.request("/cue/playhead/uniqueID")
+                if not reply:
+                    return "QLab did not answer. Try again."
+                if reply.get("status") == "denied":
+                    return "Wrong QLab passcode"
+            except PasscodeError:
+                return "Wrong QLab passcode"
+            except (OSError, ConnectionError, ValueError):
+                return "QLab not reachable"
+            finally:
+                test.close()
+            with self.lock:
+                self.passcodes[wid] = passcode
+            w.use_passcode(passcode)
+            return None
 
     def state(self, wid):
         """State for the page; without an ID (page just opened) that of the first workspace."""
@@ -723,10 +772,16 @@ def decode_audiotoolbox(path):
         _CF.CFRelease(url)
 
 
+def find_ffmpeg():
+    """ffmpeg on the PATH, or where Homebrew puts it: started from Finder, the PATH lacks those."""
+    return shutil.which("ffmpeg") or next((p for p in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg")
+                                           if os.access(p, os.X_OK)), None)
+
+
 def decode_ffmpeg(path):
-    exe = shutil.which("ffmpeg")
+    exe = find_ffmpeg()
     if not exe:
-        raise ValueError("No audio in this file")
+        raise LookupError("ffmpeg not installed")
     proc = subprocess.run([exe, "-nostdin", "-loglevel", "error", "-i", path, "-vn", "-ac", "1",
                            "-ar", str(DECODE_RATE), "-f", "s16le", "-"],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -779,6 +834,9 @@ class Waveforms:
         if entry is None:
             return {"status": "error", "message": "File not found"}
         if entry["status"] != "ok":
+            if entry.get("again"):
+                with self.lock:
+                    self.cache = {k: v for k, v in self.cache.items() if v is not entry}
             return {"status": entry["status"], "message": entry.get("message", "")}
         env = entry["env"]
         file_len = len(env) / ENV_RATE
@@ -804,10 +862,19 @@ class Waveforms:
                 continue
             entry["busy"] = True
             try:
+                try:              # macOS privacy: QLab may read Desktop, Documents etc., the script maybe not
+                    open(key[0], "rb").close()
+                except PermissionError:
+                    entry["again"] = True        # tried again when asked next, once access is allowed
+                    raise ValueError("macOS does not let the script read this file. Allow the app that runs it "
+                                     "(e.g. Terminal) in System Settings > Privacy & Security > Files and Folders.")
                 try:
                     env = decode_audiotoolbox(key[0])
-                except (OSError, ValueError):
-                    env = decode_ffmpeg(key[0])
+                except (OSError, ValueError) as e:
+                    try:
+                        env = decode_ffmpeg(key[0])
+                    except LookupError:          # say what macOS had to say about the file
+                        raise ValueError(f"{e} (macOS cannot read this file, and ffmpeg is not installed)")
                 entry["env"], entry["status"] = env, "ok"
             except (OSError, ValueError) as e:
                 entry["status"], entry["message"] = "error", str(e)
@@ -935,6 +1002,34 @@ PAGE = r"""<!DOCTYPE html>
            border-radius:8px; background:#e8862a; color:#1b1b1b; font-size:calc(18px * var(--font)); font-weight:700;
            text-align:center; box-shadow:0 6px 20px rgba(0,0,0,.6); pointer-events:none; }
   .loading #lost-sub { display:none; }
+  /* QLab passcode, when the workspace needs one: whoever enters it first unlocks it for every page */
+  /* number pad; tapping the field instead brings up the device's keyboard */
+  .needs-pass #middle { --list-min:500px !important; }      /* room for the pad */
+  /* QLab passcode needed, or the workspace still loading: only the pad and the workspace menu can be
+     used (another workspace may be ready). A cover over the rest dims it and takes the taps. Not a
+     filter on the buttons: Safari did not always repaint them when it was taken off again */
+  #app.needs-pass::before, #app.loading::before { content:""; position:fixed; inset:0; z-index:4;
+                                                background:var(--bg); opacity:.75; }
+  #ws-menu { z-index:6; }                                   /* above the cover, like #lost */
+  .needs-pass :is(#list, #notes-panel, #wave-panel), .loading :is(#list, #notes-panel, #wave-panel) {
+    filter:none; opacity:1; }                               /* the cover dims them already */
+  .needs-pass #lost > div { width:100%; max-width:440px; padding:16px; }      /* full width on a phone */
+  #qlab-pass { width:100%; max-width:340px; margin:14px auto 0; }
+  #qlab-pass input { display:block; width:100%; height:44px; padding:0 12px; border-radius:8px; border:none; font:inherit;
+                     font-size:max(16px, calc(20px * var(--font))); text-align:center; letter-spacing:4px;
+                     user-select:text; -webkit-user-select:text; }
+  #qlab-pass input:placeholder-shown { letter-spacing:0; }
+  .pad { display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; margin-top:10px; }
+  .pad button { height:56px; border-radius:8px; border:1px solid rgba(255,255,255,.5); background:rgba(255,255,255,.14);
+                color:#fff; font:inherit; font-size:calc(22px * var(--font)); font-weight:600; cursor:pointer;
+                user-select:none; -webkit-user-select:none; touch-action:manipulation; }
+  .pad [data-key="del"] { grid-column:1; }
+  .pad button:active { background:rgba(255,255,255,.35); }
+  /* which workspace the code is for: with several open, each can have its own */
+  #qlab-pass-ws { margin-top:12px; padding:8px 12px; border-radius:8px; background:rgba(255,255,255,.14);
+                  font-size:calc(20px * var(--font)); font-weight:700; overflow-wrap:anywhere; }
+  #qlab-pass-ws:empty { display:none; }
+  #qlab-pass-msg { margin-top:8px; min-height:20px; font-size:calc(14px * var(--font)); font-weight:600; }
 
   /* cue list, styled after QLab's main list */
   /* Each row is its own grid (as in v6 - selecting by tap works on the iPad).
@@ -1065,7 +1160,9 @@ PAGE = r"""<!DOCTYPE html>
   #seek-ask .buttons-row { display:flex; justify-content:flex-end; gap:10px; margin-top:12px; }
   #seek-yes { background:var(--seek-bg); color:var(--on-text); border-color:var(--seek); }
   .toolbar { position:relative; margin-top:12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-  .toolbar .spacer { flex:1; }
+  /* theme and page size wrap to the next line only together, and stay on the right */
+  .view-group { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:8px; margin-left:auto; }
+  .size-group { display:flex; align-items:center; gap:8px; }      /* if even a whole line is too short */
   .tbtn { height:40px; min-width:52px; padding:0 14px; border-radius:8px; border:1px solid var(--line);
           background:var(--raised); color:var(--header); font-size:calc(15px * var(--font)); display:flex; align-items:center;
           justify-content:center; cursor:pointer; user-select:none; -webkit-user-select:none;
@@ -1105,7 +1202,7 @@ PAGE = r"""<!DOCTYPE html>
   </div>
   <div id="toast" class="hidden"></div>
   <div class="info"><div id="list-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Cue List:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div><div id="clock"></div><div id="total"></div></div>
-  <div id="readonly">View only: QLab does not allow this remote to control the show. Start it with another passcode.</div>
+  <div id="readonly">View only: QLab's passcode for this remote only allows viewing. Start it with another one (--passcode).</div>
   <div id="middle">
   <div id="list-box">
   <div class="list" id="list">
@@ -1113,7 +1210,11 @@ PAGE = r"""<!DOCTYPE html>
       <div class="c-num">Number</div><div class="c-name">Name</div><div class="c-dur w-col" id="h-pre">Pre-wait<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur" id="h-dur">Duration<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur w-col" id="h-post">Post-wait<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-auto" title="Continue mode"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.5"/><path d="M12 6.5V22M6 16l6 6 6-6"/></svg></div></div>
     <div id="rows"></div>
   </div>
-  <div id="lost"><div><div id="lost-text"></div><div id="lost-sub"></div></div></div>
+  <div id="lost"><div><div id="lost-text"></div><div id="lost-sub"></div>
+    <div id="qlab-pass-box" class="hidden"><div id="qlab-pass-ws"></div><form id="qlab-pass">
+      <input id="qlab-pass-code" type="password" inputmode="numeric" maxlength="4" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="QLab passcode">
+      <div class="pad"><button type="button">1</button><button type="button">2</button><button type="button">3</button><button type="button">4</button><button type="button">5</button><button type="button">6</button><button type="button">7</button><button type="button">8</button><button type="button">9</button><button type="button" data-key="del" title="Delete last digit" aria-label="Delete last digit">&#9003;</button><button type="button">0</button></div></form><div id="qlab-pass-msg" role="alert"></div></div>
+  </div></div>
   </div>
   <div class="notes" id="notes-panel"><div class="title">Notes</div><div id="notes"></div></div>
   </div>
@@ -1128,11 +1229,14 @@ PAGE = r"""<!DOCTYPE html>
     <div class="tbtn" id="t-notes">Notes</div>
     <div class="tbtn" id="t-wave">Waveform</div>
     <div class="tbtn seek" id="t-seek">Seek</div>
-    <div class="spacer"></div>
+    <div class="view-group">
     <div class="tbtn" id="t-theme"></div>
+    <div class="size-group">
     <div class="tbtn" id="t-smaller">A&minus;</div>
     <div id="t-scale">100%</div>
     <div class="tbtn" id="t-bigger">A+</div>
+    </div>
+    </div>
   </div>
 </div>
 <div id="login" class="hidden"><form id="login-form">
@@ -1289,6 +1393,53 @@ document.getElementById("login-form").addEventListener("submit", async ev => {
   if (msg.textContent) code.select();
 });
 
+// ---------------------------------------------------------------- QLab passcode
+// Shown while QLab refuses the workspace. Every page sees the same state, so when anyone enters
+// the right passcode, the form goes away on all of them with their next poll.
+function showQlabPass(on) {
+  const box = document.getElementById("qlab-pass-box");
+  if (on === !box.classList.contains("hidden")) return;
+  box.classList.toggle("hidden", !on);
+  document.getElementById("app").classList.toggle("needs-pass", on);
+  document.getElementById("qlab-pass-code").value = document.getElementById("qlab-pass-msg").textContent = "";
+}
+// QLab passcodes are always four digits: the fourth one sends it, no OK needed.
+// The pad types into the field without focusing it, so no on-screen keyboard comes up.
+const PASS_DIGITS = 4;
+function padKey(key) {
+  const code = document.getElementById("qlab-pass-code");
+  if (key === "del") code.value = code.value.slice(0, -1);
+  else if (key === "ok") document.getElementById("qlab-pass").requestSubmit();
+  else if (code.value.length < PASS_DIGITS) code.value += key;
+  document.getElementById("qlab-pass-msg").textContent = "";
+  if (key !== "del" && key !== "ok" && code.value.length === PASS_DIGITS) document.getElementById("qlab-pass").requestSubmit();
+}
+document.getElementById("qlab-pass-code").addEventListener("input", ev => {      // typed into the field
+  const code = ev.target;
+  code.value = code.value.replace(/[^0-9]/g, "").slice(0, PASS_DIGITS);
+  document.getElementById("qlab-pass-msg").textContent = "";
+  if (code.value.length === PASS_DIGITS) document.getElementById("qlab-pass").requestSubmit();
+});
+let passSending = false;
+for (const b of document.querySelectorAll(".pad button")) {
+  b.addEventListener("pointerdown", ev => ev.preventDefault());      // keeps the focus (and keyboard) where it is
+  if (b.type === "button") b.addEventListener("click", () => padKey(b.dataset.key || b.textContent));
+}
+document.getElementById("qlab-pass").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const code = document.getElementById("qlab-pass-code"), msg = document.getElementById("qlab-pass-msg");
+  if (passSending || !code.value) return;
+  passSending = true;
+  msg.textContent = "";
+  try {
+    const res = await fetch(api("/qlab-passcode"), {method: "POST", body: code.value});
+    if (res.ok) { code.value = ""; code.blur(); return; }       // the next poll shows the workspace
+    msg.textContent = await res.text();
+    code.value = "";                                          // start over; the focus stays where it was
+  } catch (e) { msg.textContent = "No connection to the Mac"; }
+  finally { passSending = false; }
+});
+
 // ---------------------------------------------------------------- connection lost
 let lost = null;                      // null = connected, else when the connection was lost
 function setLost(text, loading) {
@@ -1417,6 +1568,8 @@ function render(st, at = performance.now()) {
   lastState = st;
   stateAt = at;
   setLost(st.connected ? null : st.error || "No connection to QLab", st.loading);
+  showQlabPass(!st.connected && !!st.needsPasscode);
+  document.getElementById("qlab-pass-ws").textContent = st.workspace ? "Workspace: " + st.workspace : "";
   renderMenus(st);
   panicking = st.connected && st.rows.some(c => c.panicking);
   showPanic();
@@ -1762,7 +1915,7 @@ function applyView() {
   app.style.setProperty("--font", fontFactor(app));
   app.style.zoom = view.scale;
   app.style.setProperty("--zoom", view.scale);        // vw units ignore the zoom
-  app.style.maxWidth = (MAX_WIDTH / view.scale) + "px";      // keep filling the screen width
+  app.style.maxWidth = maxWidth() + "px";
   document.getElementById("notes-panel").classList.toggle("hidden", !view.notes);
   document.getElementById("middle").classList.toggle("no-notes", !view.notes);
   document.getElementById("wave-panel").classList.toggle("hidden", !view.wave);
@@ -1781,8 +1934,11 @@ function applyView() {
   localStorage.setItem("qlabRemoteView", JSON.stringify(view));
   applyWidth();
 }
+// Widest page, before the zoom. Below 100% it keeps filling MAX_WIDTH screen pixels; above, it grows with
+// the zoom where the window has room, so a larger page size on a laptop keeps the wait columns.
+function maxWidth() { return MAX_WIDTH / Math.min(view.scale, 1); }
 function applyWidth() {
-  const width = Math.min(document.documentElement.clientWidth, MAX_WIDTH) / view.scale;
+  const width = Math.min(document.documentElement.clientWidth / view.scale, maxWidth());
   if (narrow !== width < 560 || wide !== width >= WIDE) rowsKey = null;
   narrow = width < 560; wide = width >= WIDE;
   document.getElementById("list").classList.toggle("wide", wide);
@@ -1832,6 +1988,7 @@ async function poll() {
     setLost("Logging in ...", true);
     if (linkLogin === "ready") await loginByLink();
   } else if (!st) {
+    showQlabPass(false);
     if (locked) showLogin(true);
     setLost("No connection to the Mac");
     panicking = false; showPanic();
@@ -1919,6 +2076,14 @@ function moveSelection(step) {
 document.addEventListener("keydown", ev => {
   if (ev.metaKey || ev.ctrlKey || ev.altKey) return;      // leave browser shortcuts alone
   if (loginShown()) return;            // typing the passcode: a space is not a GO
+  if (ev.target.closest && ev.target.closest("input")) return;      // same for the QLab passcode
+  const openMenu = menus.find(m => m.isOpen());
+  if (!openMenu && document.getElementById("app").classList.contains("loading")) return;     // greyed out: no GO
+  if (!openMenu && !document.getElementById("qlab-pass-box").classList.contains("hidden")) {     // Mac keyboard without clicking the field
+    const key = /^[0-9]$/.test(ev.key) ? ev.key : {Backspace: "del", Enter: "ok"}[ev.key];
+    if (key) { ev.preventDefault(); padKey(key); }
+    return;                            // nothing else works while QLab wants its passcode
+  }
   const open = menus.find(m => m.isOpen());
   if (open) {                          // keys only close the menu: Esc must not be a PANIC here
     ev.preventDefault(); open.show(false);
@@ -1976,6 +2141,29 @@ def seek(qlab, cid, t):
         qlab.send(f"/cue_id/{cid}/resume")
 
 
+class Tries:
+    """Wrong passcodes per address: after LOGIN_TRIES of them, LOGIN_WAIT seconds without trying."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.wrong = {}      # address -> (wrong tries, time of the last one)
+
+    def blocked(self, address):
+        """None, or the message for an address that has to wait."""
+        with self.lock:
+            now = time.monotonic()
+            self.wrong = {a: w for a, w in self.wrong.items() if now - w[1] < LOGIN_WAIT}
+            tries, last = self.wrong.get(address, (0, now))
+            return f"Too many tries. Wait {int(LOGIN_WAIT - (now - last)) + 1} s." if tries >= LOGIN_TRIES else None
+
+    def result(self, address, right):
+        with self.lock:
+            if right:
+                self.wrong.pop(address, None)
+            else:
+                self.wrong[address] = (self.wrong.get(address, (0, 0))[0] + 1, time.monotonic())
+
+
 class WebLogin:
     """Optional passcode for the web page (--web-passcode). A browser that sent the right one gets
     a cookie with a random token, which is valid until the server stops."""
@@ -1983,8 +2171,7 @@ class WebLogin:
     def __init__(self, passcode, port):
         self.passcode = None if passcode is None else os.fsencode(passcode)
         self.cookie = f"qlab_remote_{port}={secrets.token_urlsafe(32)}"     # cookies are shared by all ports
-        self.lock = threading.Lock()
-        self.wrong = {}      # address -> (wrong tries, time of the last one)
+        self.tries = Tries()
 
     def allowed(self, cookies):
         if self.passcode is None:
@@ -1994,20 +2181,25 @@ class WebLogin:
 
     def attempt(self, address, passcode):
         """None if the passcode is right, else (HTTP status, message)."""
-        with self.lock:
-            now = time.monotonic()
-            self.wrong = {a: w for a, w in self.wrong.items() if now - w[1] < LOGIN_WAIT}
-            tries, last = self.wrong.get(address, (0, now))
-            if tries >= LOGIN_TRIES:
-                return 429, f"Too many tries. Wait {int(LOGIN_WAIT - (now - last)) + 1} s."
-            if self.passcode is None or hmac.compare_digest(passcode, self.passcode):
-                self.wrong.pop(address, None)
-                return None
-            self.wrong[address] = (tries + 1, now)
-            return 403, "Wrong passcode"
+        waiting = self.tries.blocked(address)
+        if waiting:
+            return 429, waiting
+        right = self.passcode is None or hmac.compare_digest(passcode, self.passcode)
+        self.tries.result(address, right)
+        return None if right else (403, "Wrong passcode")
+
+
+class WebServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        """A browser that went away mid-answer (reload, closed tab, iPad asleep) is no error."""
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def make_handler(hub, waveforms, login):
+    qlab_tries = Tries()                     # QLab passcodes entered in the page
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):   # keep the console quiet
             pass
@@ -2028,19 +2220,39 @@ def make_handler(hub, waveforms, login):
             query = {k: v[-1] for k, v in parse_qs(url.query).items()}
             return url.path, url.path.rsplit("/", 1)[-1], query
 
-        def _login(self):
+        def _body(self):
+            """The request's body (a passcode), or None if there is none or it is too long."""
             try:
                 size = int(self.headers.get("Content-Length", ""))
             except ValueError:
-                size = -1
-            if not 0 <= size <= 1000:
+                return None
+            return self.rfile.read(size) if 0 <= size <= 1000 else None
+
+        def _login(self):
+            body = self._body()
+            if body is None:
                 self._send(400, b"bad passcode")
                 return
-            problem = login.attempt(self.client_address[0], self.rfile.read(size))
+            problem = login.attempt(self.client_address[0], body)
             if problem:
                 self._send(problem[0], problem[1].encode("utf-8"))
             else:
                 self._send(204, cookie=login.cookie)
+
+        def _qlab_passcode(self, query):
+            body, address = self._body(), self.client_address[0]
+            waiting = qlab_tries.blocked(address)
+            if body is None or not body.strip():
+                self._send(400, b"Enter the passcode")
+            elif waiting:
+                self._send(429, waiting.encode("utf-8"))
+            else:
+                problem = hub.unlock(query.get("ws"), body.decode("utf-8", "replace"))
+                qlab_tries.result(address, problem != "Wrong QLab passcode")
+                if problem:
+                    self._send(403, problem.encode("utf-8"))
+                else:
+                    self._send(204)
 
         def do_GET(self):
             path, name, query = self._parse()
@@ -2073,6 +2285,9 @@ def make_handler(hub, waveforms, login):
                 return
             if not login.allowed(self.headers.get("Cookie")):
                 self._send(401, b"log in first")
+                return
+            if path == "/qlab-passcode":
+                self._qlab_passcode(query)
                 return
             action = path[:-len(name)] if name else path
             if action not in ("/seek/", "/select/", "/cmd/", "/list/") or (action == "/cmd/" and name not in COMMANDS):
@@ -2193,7 +2408,7 @@ def qlab_problems(host, port, passcode):
             elif not conn.can_control:
                 problems.append(f"{name}: QLab only allows viewing. GO, STOP and PANIC will not work.")
         except PasscodeError as e:
-            problems.append(f"{name}: {e}")
+            problems.append(f"{name}: {e}. Enter it in the web page or start with --passcode.")
         except (OSError, ValueError) as e:
             problems.append(f"{name}: {connection_problem(e, host, port)}")
         finally:
@@ -2227,7 +2442,7 @@ def main():
     ap.add_argument("--qlab-port", type=port_number, default=53000, help="QLab OSC port. Default 53000")
     ap.add_argument("--passcode", default=None,
                     help="QLab OSC passcode, if the workspace has one "
-                         "(Workspace Settings > Network). Default: none")
+                         "(Workspace Settings > Network). Without it, the page asks for it. Default: none")
     ap.add_argument("--web-passcode", type=web_passcode, default=None,
                     help="ask for this passcode on the web page. Separate from the QLab one. Default: none")
     ap.add_argument("--no-browser", action="store_true", help="do not open the page in the browser")
@@ -2239,7 +2454,7 @@ def main():
     try:
         if port_taken(local, args.port):     # macOS would let two servers share the port
             raise OSError(errno.EADDRINUSE, "in use")
-        server = ThreadingHTTPServer((args.host, args.port), make_handler(hub, waveforms, WebLogin(args.web_passcode, args.port)))
+        server = WebServer((args.host, args.port), make_handler(hub, waveforms, WebLogin(args.web_passcode, args.port)))
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             sys.exit(f"Port {args.port} is already in use. Is the remote already running? "

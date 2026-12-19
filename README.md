@@ -28,7 +28,9 @@ python3 WebRemoteForQLab.py
 The page http://127.0.0.1:8080 then opens in your browser. Add `--no-browser` if
 you do not want that.
 
-If the workspace has an OSC passcode, add it:
+If the workspace has an OSC passcode, the page asks for it. Whoever enters it
+first unlocks the workspace for all devices until the script stops. You can also
+give it at the start:
 
 ```
 python3 WebRemoteForQLab.py --passcode 1234
