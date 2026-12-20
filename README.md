@@ -52,6 +52,16 @@ the start. Anyone who has the link can control the show.
 This passcode is separate from the one in QLab. The connection is not encrypted,
 so still use a network you trust.
 
+To only watch the show, open `http://<IP of the Mac>:8080/monitor`. It shows the
+same page without any controls, and it cannot control the show even with its
+address changed. It needs no passcode, unless you set one for it:
+
+```
+python3 WebRemoteForQLab.py --host 0.0.0.0 --web-passcode <passcode> --web-monitor-passcode <passcode>
+```
+
+Without `--web-passcode`, the page with controls stays open to everyone.
+
 Other options: `--port` (web page port, default 8080), `--qlab-host` and
 `--qlab-port` (default 127.0.0.1 and 53000). Run with `--help` for details.
 
@@ -73,8 +83,16 @@ Other options: `--port` (web page port, default 8080), `--qlab-host` and
 - Tap the arrow next to Duration, Pre-wait or Post-wait to switch between elapsed
   (>) and remaining (<) time, as in QLab.
 - Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
+- The padlock in the bottom bar locks the controls on this device, after a
+  confirmation: no GO, STOP, PANIC, selection or cue list changes, also not from
+  the keyboard. Choosing another workspace still works, as it only changes what
+  the page shows. Unlocking asks again. The lock stays after a reload, but not after the script was restarted.
 
 <img src="docs/screenshot-compact.png" alt="Compact view at 80% with a folded group, the workspace menu, pre-wait and post-wait columns, notes hidden and Seek switched on" width="600">
+
+<img src="docs/screenshot-locked.png" alt="Phone with the controls locked" width="290"> <img src="docs/screenshot-monitor.png" alt="The monitor page on a phone, without controls" width="290">
+
+Left: controls locked. Right: the monitor page.
 
 The waveform is read from the cue's media file, so the files must be on the
 Mac that runs the script.

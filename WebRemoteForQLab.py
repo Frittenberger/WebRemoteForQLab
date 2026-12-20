@@ -19,6 +19,9 @@ If the QLab workspace has an OSC passcode, pass it with --passcode 1234
 needs one, and the passcode then counts for that workspace until the script stops.
 --web-passcode <passcode> is separate: the web page then asks for it before it shows or does anything.
 A link with ?passcode=<passcode> logs in by itself.
+/monitor shows the same page without any controls, for anyone (or with --web-monitor-passcode
+<passcode> only after that one). Its login never allows controlling. A lock button on the page
+with controls blocks them on that device until it is unlocked.
 
 QLab has no OSC query for waveforms, so the waveform is read from the cue's media
 file (path from /cue_id/<id>/fileTarget). Files are decoded in memory with macOS's
@@ -1154,11 +1157,25 @@ PAGE = r"""<!DOCTYPE html>
 
   /* bottom bar: show/hide panels, page size */
   /* question before Seek is switched on: lies over the waveform, nothing moves and nothing is blocked */
-  #seek-ask { position:absolute; left:0; right:0; bottom:calc(100% + 12px); z-index:6; padding:14px 16px;
-              border:2px solid var(--seek); border-radius:8px; background:var(--raised); color:var(--text);
-              font-size:calc(15px * var(--font)); line-height:21px; box-shadow:0 6px 20px rgba(0,0,0,.45); }
-  #seek-ask .buttons-row { display:flex; justify-content:flex-end; gap:10px; margin-top:12px; }
-  #seek-yes { background:var(--seek-bg); color:var(--on-text); border-color:var(--seek); }
+  .ask { position:absolute; left:0; right:0; bottom:calc(100% + 12px); z-index:6; padding:14px 16px;
+         border:2px solid var(--seek); border-radius:8px; background:var(--raised); color:var(--text);
+         font-size:calc(15px * var(--font)); line-height:21px; box-shadow:0 6px 20px rgba(0,0,0,.45); }
+  .ask .buttons-row { display:flex; justify-content:flex-end; gap:10px; margin-top:12px; }
+  #seek-yes, #lock-yes { background:var(--seek-bg); color:var(--on-text); border-color:var(--seek); }
+  /* lock: this device only shows. Plain grey colours, no filter (see the cover above) */
+  #t-lock svg.icon { width:22px; height:22px; margin:-2px 0; }
+  .btn-lock { display:none; }
+  .btn { position:relative; }
+  .ctl-locked .btn-lock { display:block; position:absolute; top:8px; left:8px; width:18px; height:18px; stroke-width:2; }
+  .ctl-locked .btn { background:var(--panel) !important; border-color:var(--line) !important;
+                     color:var(--header) !important; animation:none !important; cursor:default; }
+  .ctl-locked #t-seek { opacity:.35; pointer-events:none; }
+  .ctl-locked #list-menu .menu-arrow { visibility:hidden; }
+  /* /monitor: no controls at all */
+  .monitor .buttons, .monitor #t-seek, .monitor #t-lock, .monitor .ask, .monitor #qlab-pass,
+  .monitor #qlab-pass-msg, .monitor #list-menu .menu-arrow { display:none !important; }
+  #qlab-pass-hint { display:none; margin-top:10px; font-size:calc(15px * var(--font)); }
+  .monitor #qlab-pass-hint { display:block; }
   .toolbar { position:relative; margin-top:12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   /* theme and page size wrap to the next line only together, and stay on the right */
   .view-group { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:8px; margin-left:auto; }
@@ -1211,7 +1228,7 @@ PAGE = r"""<!DOCTYPE html>
     <div id="rows"></div>
   </div>
   <div id="lost"><div><div id="lost-text"></div><div id="lost-sub"></div>
-    <div id="qlab-pass-box" class="hidden"><div id="qlab-pass-ws"></div><form id="qlab-pass">
+    <div id="qlab-pass-box" class="hidden"><div id="qlab-pass-ws"></div><div id="qlab-pass-hint">Enter it on a page with controls.</div><form id="qlab-pass">
       <input id="qlab-pass-code" type="password" inputmode="numeric" maxlength="4" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="QLab passcode">
       <div class="pad"><button type="button">1</button><button type="button">2</button><button type="button">3</button><button type="button">4</button><button type="button">5</button><button type="button">6</button><button type="button">7</button><button type="button">8</button><button type="button">9</button><button type="button" data-key="del" title="Delete last digit" aria-label="Delete last digit">&#9003;</button><button type="button">0</button></div></form><div id="qlab-pass-msg" role="alert"></div></div>
   </div></div>
@@ -1223,12 +1240,15 @@ PAGE = r"""<!DOCTYPE html>
     <div id="wave-box"><canvas id="wave-canvas"></canvas><div id="wave-msg"></div></div>
   </div>
   <div class="toolbar">
-    <div id="seek-ask" class="hidden"><b>Enable Seek?</b><br>Tapping the waveform will then immediately jump the
+    <div id="lock-ask" class="ask hidden"><div id="lock-text"></div>
+      <div class="buttons-row"><div class="tbtn" id="lock-no">Cancel</div><div class="tbtn" id="lock-yes"></div></div></div>
+    <div id="seek-ask" class="ask hidden"><b>Enable Seek?</b><br>Tapping the waveform will then immediately jump the
       selected cue to that position, even while it is playing.
       <div class="buttons-row"><div class="tbtn" id="seek-no">Cancel</div><div class="tbtn" id="seek-yes">Enable Seek</div></div></div>
     <div class="tbtn" id="t-notes">Notes</div>
     <div class="tbtn" id="t-wave">Waveform</div>
     <div class="tbtn seek" id="t-seek">Seek</div>
+    <div class="tbtn" id="t-lock"></div>
     <div class="view-group">
     <div class="tbtn" id="t-theme"></div>
     <div class="size-group">
@@ -1329,11 +1349,19 @@ function toast(text) {
   t.textContent = text; t.classList.remove("hidden");
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add("hidden"), 3000);
 }
+// /monitor only shows: no controls, and its login is not enough for them on the server either
+const MONITOR = document.documentElement.classList.contains("monitor");
+// Lock: this device only shows until it is unlocked. Kept over a reload, but not over a restart
+// of the script: it is stored with the ID of this run of the server (data-run).
+const RUN = document.documentElement.dataset.run;
+let ctlLocked = !MONITOR && localStorage.getItem("qlabRemoteLocked") === RUN;
 let serverNow = null, serverNowAt = 0;         // the server's clock, from the last poll
 const waiting = new Set();
 // Send one action. It carries the time of the press and the server drops it when it arrives late,
 // so nothing pressed during a connection problem is carried out afterwards.
 async function post(path, label) {
+  if (MONITOR) return false;
+  if (ctlLocked) { toast(label + " not sent: controls are locked"); return false; }
   const at = serverNow === null ? null : serverNow + (performance.now() - serverNowAt) / 1000;
   // PANIC is always tried, everything else only with a working connection
   if (at === null || (lost !== null && label !== "PANIC")) { toast(label + " not sent: no connection"); return false; }
@@ -1371,13 +1399,14 @@ function showLogin(on) {
 // "" = logged in: the next poll gets an answer and closes the login
 async function login(code) {
   try {
-    const res = await fetch("/login", {method: "POST", body: code});
+    const res = await fetch(MONITOR ? "/login?monitor=1" : "/login", {method: "POST", body: code});
     return res.ok ? "" : await res.text();
   } catch (e) { return "No connection to the Mac"; }
 }
 // ?passcode=... in the page's address logs in without asking. It stays there, so a bookmark or Home
 // Screen icon keeps it. Tried once each time the login is needed: an old link must not use up the tries.
 const linkCode = new URLSearchParams(location.search).get("passcode");
+if (MONITOR) document.querySelector("#login label").textContent = "Web Remote for QLab: Monitor";
 let linkLogin = linkCode ? "ready" : "used";      // "ready", "busy" or "used"
 async function loginByLink() {
   linkLogin = "busy";
@@ -1468,7 +1497,9 @@ function el(tag, cls) { const e = document.createElement(tag); if (cls) e.classN
 // another one. Remembered for the next visit; "" = let the server pick the first one.
 let ws = localStorage.getItem("qlabRemoteWorkspace") || "";
 let wsFixed = false;                  // true once shown: from then on only the user changes it
-function api(path) { return path + (path.includes("?") ? "&" : "?") + "ws=" + encodeURIComponent(ws); }
+function api(path) {
+  return path + (path.includes("?") ? "&" : "?") + "ws=" + encodeURIComponent(ws) + (MONITOR ? "&monitor=1" : "");
+}
 function setWorkspace(id) {
   ws = id; wsFixed = true;
   localStorage.setItem("qlabRemoteWorkspace", id);
@@ -1523,10 +1554,10 @@ const listMenu = makeMenu("list-menu", id => { if (id !== listId) post("/list/" 
 let listId = null, readOnly = false;
 function renderMenus(st) {
   const list = st.workspaces || [], choice = list.length > 1 || (st.closed && list.length > 0);
-  wsMenu.update(list, st.workspaceId, st.workspace || (choice ? "Choose workspace" : ""), choice);
+  wsMenu.update(list, st.workspaceId, st.workspace || (choice ? "Choose workspace" : ""), choice);      // only changes this page
   const lists = st.lists || [];
   if (st.listId !== listId) { listId = st.listId; pendingAt = 0; focusId = null; document.getElementById("list").scrollTop = 0; }
-  listMenu.update(lists, listId, lists.length ? (lists.find(l => l.id === listId) || {}).name || "Untitled" : "", lists.length > 1);
+  listMenu.update(lists, listId, lists.length ? (lists.find(l => l.id === listId) || {}).name || "Untitled" : "", lists.length > 1 && !ctlLocked && !MONITOR);
   readOnly = !!st.readOnly;
   document.getElementById("app").classList.toggle("readonly", readOnly);
 }
@@ -1873,12 +1904,47 @@ function applySeek() {
 function askSeek(on) { document.getElementById("seek-ask").classList.toggle("hidden", !on); }
 function seekAsked() { return !document.getElementById("seek-ask").classList.contains("hidden"); }
 document.getElementById("t-seek").addEventListener("click", () => {
+  if (ctlLocked || MONITOR) return;
   if (seekOn) { seekOn = false; applySeek(); } else askSeek(!seekAsked());
 });
 document.getElementById("seek-no").addEventListener("click", () => askSeek(false));
+document.getElementById("t-seek").addEventListener("click", () => askLock(false));
 document.getElementById("seek-yes").addEventListener("click", () => { askSeek(false); seekOn = true; applySeek(); });
+// Lock and unlock both ask first, in the same way as Seek
+const PADLOCK = '<svg class="icon" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+const PADLOCK_OPEN = '<svg class="icon" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.7-1.5"/></svg>';
+for (const b of document.querySelectorAll(".btn")) b.insertAdjacentHTML("afterbegin", PADLOCK.replace('class="icon"', 'class="icon btn-lock"'));
+function lockAsked() { return !document.getElementById("lock-ask").classList.contains("hidden"); }
+function askLock(on) {
+  if (on) {
+    askSeek(false);
+    document.getElementById("lock-text").innerHTML = ctlLocked
+      ? "<b>Unlock the controls?</b><br>GO, STOP, PANIC, the selection and the keyboard work again on this device."
+      : "<b>Lock the controls?</b><br>This device then only shows the show: no GO, STOP, PANIC, selection or cue list changes, also not from the keyboard, until it is unlocked.";
+    document.getElementById("lock-yes").textContent = ctlLocked ? "Unlock" : "Lock";
+  }
+  document.getElementById("lock-ask").classList.toggle("hidden", !on);
+}
+function applyLock() {
+  document.getElementById("app").classList.toggle("ctl-locked", ctlLocked);
+  const b = document.getElementById("t-lock");
+  b.innerHTML = ctlLocked ? PADLOCK : PADLOCK_OPEN;
+  b.classList.toggle("on", ctlLocked);
+  b.title = ctlLocked ? "Controls locked. Click to unlock" : "Lock the controls on this device";
+  if (ctlLocked) { seekOn = false; applySeek(); askSeek(false); for (const m of menus) m.show(false); }
+  if (lastState) renderMenus(lastState);
+}
+document.getElementById("t-lock").addEventListener("click", () => askLock(!lockAsked()));
+document.getElementById("lock-no").addEventListener("click", () => askLock(false));
+document.getElementById("lock-yes").addEventListener("click", () => {
+  askLock(false);
+  ctlLocked = !ctlLocked;
+  if (ctlLocked) localStorage.setItem("qlabRemoteLocked", RUN); else localStorage.removeItem("qlabRemoteLocked");
+  applyLock();
+});
+applyLock();
 document.getElementById("wave-canvas").addEventListener("pointerdown", ev => {
-  if (!seekOn || !wSel || !wData || lost !== null) return;
+  if (!seekOn || ctlLocked || MONITOR || !wSel || !wData || lost !== null) return;
   ev.preventDefault();
   const r = ev.currentTarget.getBoundingClientRect();
   const frac = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
@@ -2006,6 +2072,8 @@ poll();
 // click / tap on a row selects that cue in QLab
 // select a cue in QLab; shown at once, QLab's own selection takes over after a moment
 function selectCue(id) {
+  if (MONITOR) return;
+  if (ctlLocked) { toast("Selection not sent: controls are locked"); return; }
   if (readOnly) { toast("Selection not sent: view only"); return; }
   pendingSel = id; pendingAt = Date.now(); rowsKey = null;
   for (const o of document.querySelectorAll("#rows .row")) {
@@ -2078,6 +2146,11 @@ document.addEventListener("keydown", ev => {
   if (loginShown()) return;            // typing the passcode: a space is not a GO
   if (ev.target.closest && ev.target.closest("input")) return;      // same for the QLab passcode
   const openMenu = menus.find(m => m.isOpen());
+  if (MONITOR || ctlLocked) {          // only shows: keys close what is open, nothing else
+    if (openMenu) { ev.preventDefault(); openMenu.show(false); }
+    else if (lockAsked() && ev.key === "Escape") { ev.preventDefault(); askLock(false); }
+    return;
+  }
   if (!openMenu && document.getElementById("app").classList.contains("loading")) return;     // greyed out: no GO
   if (!openMenu && !document.getElementById("qlab-pass-box").classList.contains("hidden")) {     // Mac keyboard without clicking the field
     const key = /^[0-9]$/.test(ev.key) ? ev.key : {Backspace: "del", Enter: "ok"}[ev.key];
@@ -2103,6 +2176,14 @@ document.addEventListener("keydown", ev => {
 </script>
 </body></html>
 """
+
+
+# A new ID each time the script starts: a locked page stays locked over a reload, not over a restart
+RUN_ID = secrets.token_hex(8)
+PAGE = PAGE.replace('<html lang="en">', f'<html lang="en" data-run="{RUN_ID}">', 1)
+# /monitor: the same page without controls (see MONITOR in its script)
+MONITOR_PAGE = PAGE.replace('<html lang="en"', '<html lang="en" class="monitor"', 1).replace(
+    "<title>Web Remote for QLab</title>", "<title>Web Remote for QLab: Monitor</title>", 1)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -2165,26 +2246,41 @@ class Tries:
 
 
 class WebLogin:
-    """Optional passcode for the web page (--web-passcode). A browser that sent the right one gets
-    a cookie with a random token, which is valid until the server stops."""
+    """Optional passcodes for the web page: --web-passcode for the page with controls,
+    --web-monitor-passcode for /monitor, which only shows. A browser that sent the right one gets a
+    cookie with a random token, which is valid until the server stops. Without a monitor passcode
+    anyone may monitor; the control login allows monitoring too."""
 
-    def __init__(self, passcode, port):
+    def __init__(self, passcode, port, monitor_passcode=None):
         self.passcode = None if passcode is None else os.fsencode(passcode)
+        self.monitor_passcode = None if monitor_passcode is None else os.fsencode(monitor_passcode)
         self.cookie = f"qlab_remote_{port}={secrets.token_urlsafe(32)}"     # cookies are shared by all ports
+        self.monitor_cookie = f"qlab_monitor_{port}={secrets.token_urlsafe(32)}"
         self.tries = Tries()
 
-    def allowed(self, cookies):
-        if self.passcode is None:
-            return True
-        return any(hmac.compare_digest(c.strip().encode("utf-8", "replace"), self.cookie.encode())
+    @staticmethod
+    def _has(cookies, cookie):
+        return any(hmac.compare_digest(c.strip().encode("utf-8", "replace"), cookie.encode())
                    for c in (cookies or "").split(";"))
 
-    def attempt(self, address, passcode):
+    def allowed(self, cookies):
+        """May control (and see) everything."""
+        return self.passcode is None or self._has(cookies, self.cookie)
+
+    def may_monitor(self, cookies):
+        """May see, from /monitor: anyone without a monitor passcode, else after logging in with it or
+        with the web passcode. Not just because the page with controls is open (no web passcode)."""
+        if self.monitor_passcode is None or self._has(cookies, self.monitor_cookie):
+            return True
+        return self.passcode is not None and self._has(cookies, self.cookie)
+
+    def attempt(self, address, passcode, monitor=False):
         """None if the passcode is right, else (HTTP status, message)."""
         waiting = self.tries.blocked(address)
         if waiting:
             return 429, waiting
-        right = self.passcode is None or hmac.compare_digest(passcode, self.passcode)
+        wanted = self.monitor_passcode if monitor else self.passcode
+        right = wanted is None or hmac.compare_digest(passcode, wanted)
         self.tries.result(address, right)
         return None if right else (403, "Wrong passcode")
 
@@ -2228,16 +2324,16 @@ def make_handler(hub, waveforms, login):
                 return None
             return self.rfile.read(size) if 0 <= size <= 1000 else None
 
-        def _login(self):
-            body = self._body()
+        def _login(self, query):
+            body, monitor = self._body(), query.get("monitor") == "1"
             if body is None:
                 self._send(400, b"bad passcode")
                 return
-            problem = login.attempt(self.client_address[0], body)
+            problem = login.attempt(self.client_address[0], body, monitor)
             if problem:
                 self._send(problem[0], problem[1].encode("utf-8"))
             else:
-                self._send(204, cookie=login.cookie)
+                self._send(204, cookie=login.monitor_cookie if monitor else login.cookie)
 
         def _qlab_passcode(self, query):
             body, address = self._body(), self.client_address[0]
@@ -2256,9 +2352,13 @@ def make_handler(hub, waveforms, login):
 
         def do_GET(self):
             path, name, query = self._parse()
+            cookies = self.headers.get("Cookie")
             if path in ("/", "/index.html"):            # the page itself holds nothing from QLab
                 self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
-            elif not login.allowed(self.headers.get("Cookie")):
+            elif path == "/monitor":
+                self._send(200, MONITOR_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            # reading: the page with controls needs its login, /monitor (monitor=1) the monitor one
+            elif not (login.may_monitor(cookies) if query.get("monitor") == "1" else login.allowed(cookies)):
                 self._send(401, b"log in first")
             elif path == "/state":
                 state = dict(hub.state(query.get("ws")), now=time.monotonic())
@@ -2281,9 +2381,9 @@ def make_handler(hub, waveforms, login):
         def do_POST(self):
             path, name, query = self._parse()
             if path == "/login":
-                self._login()
+                self._login(query)
                 return
-            if not login.allowed(self.headers.get("Cookie")):
+            if not login.allowed(self.headers.get("Cookie")):       # the monitor login never allows this
                 self._send(401, b"log in first")
                 return
             if path == "/qlab-passcode":
@@ -2445,6 +2545,9 @@ def main():
                          "(Workspace Settings > Network). Without it, the page asks for it. Default: none")
     ap.add_argument("--web-passcode", type=web_passcode, default=None,
                     help="ask for this passcode on the web page. Separate from the QLab one. Default: none")
+    ap.add_argument("--web-monitor-passcode", type=web_passcode, default=None,
+                    help="ask for this passcode on /monitor, the page that only shows. "
+                         "Default: none, anyone who can reach the page may watch")
     ap.add_argument("--no-browser", action="store_true", help="do not open the page in the browser")
     args = ap.parse_args()
 
@@ -2454,7 +2557,8 @@ def main():
     try:
         if port_taken(local, args.port):     # macOS would let two servers share the port
             raise OSError(errno.EADDRINUSE, "in use")
-        server = WebServer((args.host, args.port), make_handler(hub, waveforms, WebLogin(args.web_passcode, args.port)))
+        server = WebServer((args.host, args.port), make_handler(hub, waveforms, WebLogin(args.web_passcode, args.port,
+                                                                           args.web_monitor_passcode)))
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             sys.exit(f"Port {args.port} is already in use. Is the remote already running? "
@@ -2468,16 +2572,23 @@ def main():
     hub.start()
     url = f"http://{local}:{args.port}"
     if len(sys.argv) == 1:                   # started without arguments: say what is possible
-        print(f"Web Remote for QLab is running: {url}\n"
+        print(f"Web Remote for QLab is running.\n"
               f"To use it from other devices, stop it and start it with --host 0.0.0.0\n"
               f"(add --web-passcode <passcode> to protect the page),\n"
               f"then open http://{lan_address() or '<IP of this Mac>'}:{args.port} there.\n"
               f"All options: --help. Stop with Ctrl+C.", flush=True)
+    # both pages, with their passcode in the address if there is one: such a link logs in by itself
+    address = lan_address() or "<IP of this Mac>" if args.host == "0.0.0.0" else args.host
+    control, monitor = f"http://{address}:{args.port}/", f"http://{address}:{args.port}/monitor"
     if args.web_passcode is not None:
-        query = "/?passcode=" + quote(os.fsencode(args.web_passcode), safe="")
-        url += query
-        address = lan_address() or "<IP of this Mac>" if args.host == "0.0.0.0" else args.host
-        print(f"Link that logs in by itself: http://{address}:{args.port}{query}", flush=True)
+        query = "?passcode=" + quote(os.fsencode(args.web_passcode), safe="")
+        url, control = url + "/" + query, control + query
+    if args.web_monitor_passcode is not None:
+        monitor += "?passcode=" + quote(os.fsencode(args.web_monitor_passcode), safe="")
+    print(f"Page with controls:    {control}\n"
+          f"Monitor (no controls): {monitor}", flush=True)
+    if args.web_monitor_passcode is not None and args.web_passcode is None:
+        print("Note: without --web-passcode, the page with controls needs no passcode at all.", flush=True)
     if not args.no_browser:                  # the server is already listening, so the page will load
         threading.Thread(target=open_browser, args=(url,), daemon=True).start()
     threading.Thread(target=report_qlab, args=(args,), daemon=True).start()
