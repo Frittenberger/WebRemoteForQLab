@@ -521,6 +521,11 @@ class Poller(threading.Thread):
         with self.media_lock:
             return self.media.get(cid)
 
+    def notes_of(self, cid):
+        """Notes of any cue in the list, from the last full read (for the monitor's preview)."""
+        st = self.static.get(cid)
+        return st["notes"] if st else ""
+
     def run(self):
         while not self.stopped:
             try:
@@ -785,7 +790,8 @@ def decode_ffmpeg(path):
     exe = find_ffmpeg()
     if not exe:
         raise LookupError("ffmpeg not installed")
-    proc = subprocess.run([exe, "-nostdin", "-loglevel", "error", "-i", path, "-vn", "-ac", "1",
+    # the first sound track, as macOS reads it and QLab plays it unless told otherwise
+    proc = subprocess.run([exe, "-nostdin", "-loglevel", "error", "-i", path, "-map", "0:a:0", "-ac", "1",
                            "-ar", str(DECODE_RATE), "-f", "s16le", "-"],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if proc.returncode != 0 or not proc.stdout:
@@ -935,8 +941,9 @@ PAGE = r"""<!DOCTYPE html>
   #app { display:flex; flex-direction:column; }
   #app > * { flex:none; }
   #app::after { content:""; flex:none; height:calc(20px + env(safe-area-inset-bottom, 0px)); }      /* space at the bottom */
-  /* The grid gives both their minimum, then the rest evenly until one has all it needs. --rows: rows in the list */
-  #app > #middle { --list-min:calc(30px + 30px * min(var(--rows, 1), 6)); --notes-min:100px;
+  /* The grid gives both their minimum, then the rest evenly until one has all it needs. --rows: rows in the list.
+     --notes-fit: the notes panel with the longest notes, up to a few lines (fitNotes) */
+  #app > #middle { --list-min:calc(30px + 30px * min(var(--rows, 1), 6)); --notes-min:min(var(--notes-fit, 100px), 190px);
                    flex:0 1 auto; min-height:calc(var(--list-min) + var(--notes-min)); display:grid; grid-template-columns:minmax(0,1fr);
                    grid-template-rows:minmax(var(--list-min), max-content) minmax(var(--notes-min), max-content); }
   #app > #middle.no-notes { --notes-min:0px; grid-template-rows:minmax(var(--list-min), max-content); }
@@ -1041,22 +1048,31 @@ PAGE = r"""<!DOCTYPE html>
      are narrower than 1ch); the name column gives way, never the times.
      .hours: a time of one hour or more. */
   .list { border:1px solid var(--line); border-radius:6px; overflow:hidden; background:var(--row-b);
-          position:relative; --dur:calc(8ch + 24px); --w:0px; }
-  .list.hours { --dur:calc(10ch + 24px); }
+          position:relative; --dur:calc(8ch + var(--pad)); --w:0px; --type:26px; --auto:38px;
+          --pad:24px; --num:calc(4ch + 26px); }
+  .list.hours { --dur:calc(10ch + var(--pad)); }
   /* .wide: room for the columns with the pre-wait and post-wait */
-  .list.wide { --w:calc(8ch + 24px); }
-  .list.wide.hours { --w:calc(10ch + 24px); }
+  .list.wide { --w:calc(8ch + var(--pad)); }
+  .list.wide.hours { --w:calc(10ch + var(--pad)); }
   .w-col { display:none !important; }
   .list.wide .w-col { display:flex !important; }
-  .list.wide .cols { grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--w) var(--dur) var(--w) 38px; }
+  .list.wide .cols { grid-template-columns:14px 26px var(--type) var(--num) minmax(0,1fr) var(--w) var(--dur) var(--w) var(--auto); }
+  /* too little room for the names (squeezeCols): first without the continue mode, then also without the type,
+     then less space around numbers and times */
+  :is(.sq1, .sq2, .sq3, .sq4) .list { --auto:0px; }
+  :is(.sq2, .sq3, .sq4) .list { --type:0px; }
+  :is(.sq3, .sq4) .list { --pad:10px; --num:calc(4ch + 10px); }
+  :is(.sq1, .sq2, .sq3, .sq4) .c-auto, :is(.sq2, .sq3, .sq4) .c-type { visibility:hidden; overflow:hidden; padding:0; }
+  #app.sq4 { padding-left:calc(6px + env(safe-area-inset-left, 0px)); padding-right:calc(6px + env(safe-area-inset-right, 0px)); }
   #list { min-height:0; overflow-y:auto; }
   .cols { display:grid; align-items:center;
-          grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--dur) 38px; }
+          grid-template-columns:14px 26px var(--type) var(--num) minmax(0,1fr) var(--dur) var(--auto); }
   .head { position:sticky; top:0; z-index:2; height:28px; background:var(--head); border-bottom:1px solid var(--line); color:var(--header);
           font-size:calc(14px * var(--font)); }   /* same font size as the rows, so the ch-based columns line up */
   .head > div { font-size:calc(13px * var(--font)); padding:0 6px; border-left:1px solid var(--line); height:100%; display:flex; align-items:center; }
   .head > div:nth-child(-n+3) { border-left:none; }
-  .head .c-num { justify-content:center; }
+  .head > :is(.c-num, .c-name) { overflow:hidden; white-space:nowrap; }      /* the heading never runs into the next column */
+  .head .c-num { justify-content:safe center; }          /* too narrow: cut at the end, not at both sides */
   /* a tap switches the column between elapsed and remaining time, with the arrows QLab uses for it */
   .head .c-dur { justify-content:center; gap:5px; cursor:pointer; white-space:nowrap; user-select:none;
                  -webkit-user-select:none; touch-action:manipulation; }
@@ -1102,10 +1118,11 @@ PAGE = r"""<!DOCTYPE html>
   .group .group .group { --i:2; }
   .group .group .group .group { --i:3; }
   .group::after { content:""; position:absolute; top:1px; bottom:calc(1px + 3px * var(--i));
-                  left:calc(93px + 4ch + 4px * var(--i)); right:calc(var(--dur) + 2 * var(--w) + 41px + 4px * var(--i));
+                  left:calc(41px + var(--type) + var(--num) + 4px * var(--i));
+                  right:calc(var(--dur) + 2 * var(--w) + var(--auto) + 3px + 4px * var(--i));
                   border:1px solid var(--frame); border-radius:5px; pointer-events:none; }
   /* fold arrow: sits left of the name, the area to tap is much wider */
-  .c-fold { position:absolute; top:0; bottom:0; left:calc(70px + 4ch); width:66px; padding-left:36px;
+  .c-fold { position:absolute; top:0; bottom:0; left:calc(18px + var(--type) + var(--num)); width:66px; padding-left:36px;
             display:flex; align-items:center; }
   .c-fold svg { transform:rotate(90deg); }
   .c-fold.folded svg { transform:none; }
@@ -1174,18 +1191,22 @@ PAGE = r"""<!DOCTYPE html>
   /* /monitor: no controls at all */
   .monitor .buttons, .monitor #t-seek, .monitor #t-lock, .monitor .ask, .monitor #qlab-pass,
   .monitor #qlab-pass-msg, .monitor #list-menu .menu-arrow { display:none !important; }
+  #t-follow { display:none; }
+  .monitor #t-follow { display:flex; }
   #qlab-pass-hint { display:none; margin-top:10px; font-size:calc(15px * var(--font)); }
   .monitor #qlab-pass-hint { display:block; }
   .toolbar { position:relative; margin-top:12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   /* theme and page size wrap to the next line only together, and stay on the right */
   .view-group { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:8px; margin-left:auto; }
-  .size-group { display:flex; align-items:center; gap:8px; }      /* if even a whole line is too short */
+  .size-group { display:flex; align-items:center; gap:8px; }
+  .view-group.wrapped { margin-left:0; justify-content:flex-start; }      /* on a line of its own: left */      /* if even a whole line is too short */
   .tbtn { height:40px; min-width:52px; padding:0 14px; border-radius:8px; border:1px solid var(--line);
           background:var(--raised); color:var(--header); font-size:calc(15px * var(--font)); display:flex; align-items:center;
           justify-content:center; cursor:pointer; user-select:none; -webkit-user-select:none;
           touch-action:manipulation; }
   .tbtn.on { background:var(--on); color:var(--on-text); border-color:var(--on-edge); }
   .tbtn:active { filter:brightness(var(--press)); }
+  .tbtn.at-limit { opacity:.35; pointer-events:none; }     /* A+ when the screen has no room for a larger page */
   #t-theme svg.icon { width:26px; height:26px; stroke-width:1.4; margin:-4px 0; }
   #t-scale { min-width:52px; text-align:center; color:var(--header); font-size:calc(14px * var(--font));
              font-variant-numeric:tabular-nums; }
@@ -1223,7 +1244,7 @@ PAGE = r"""<!DOCTYPE html>
   <div id="middle">
   <div id="list-box">
   <div class="list" id="list">
-    <div class="cols head"><div></div><div></div><div></div>
+    <div class="cols head"><div></div><div></div><div class="c-type"></div>
       <div class="c-num">Number</div><div class="c-name">Name</div><div class="c-dur w-col" id="h-pre">Pre-wait<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur" id="h-dur">Duration<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur w-col" id="h-post">Post-wait<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-auto" title="Continue mode"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.5"/><path d="M12 6.5V22M6 16l6 6 6-6"/></svg></div></div>
     <div id="rows"></div>
   </div>
@@ -1249,6 +1270,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="tbtn" id="t-wave">Waveform</div>
     <div class="tbtn seek" id="t-seek">Seek</div>
     <div class="tbtn" id="t-lock"></div>
+    <div class="tbtn on" id="t-follow" title="Show the cue selected in QLab">Follow QLab</div>
     <div class="view-group">
     <div class="tbtn" id="t-theme"></div>
     <div class="size-group">
@@ -1501,7 +1523,7 @@ function api(path) {
   return path + (path.includes("?") ? "&" : "?") + "ws=" + encodeURIComponent(ws) + (MONITOR ? "&monitor=1" : "");
 }
 function setWorkspace(id) {
-  ws = id; wsFixed = true;
+  ws = id; wsFixed = true; previewId = null;
   localStorage.setItem("qlabRemoteWorkspace", id);
 }
 
@@ -1563,6 +1585,9 @@ function renderMenus(st) {
 }
 
 let pendingSel = null, pendingAt = 0;
+// Monitor: a tapped cue shows its notes and waveform on this page only; QLab's selection and playhead
+// stay as they are. "Follow QLab" (lit while it does, the default) shows QLab's selection again.
+let previewId = null;
 let qlabSel = [], rowOrder = [];      // QLab's selection and the cue order, from the last poll
 let liveRows = [], stateAt = 0;       // running/paused rows, updated every frame
 let lastState = null;
@@ -1621,7 +1646,10 @@ function render(st, at = performance.now()) {
     inside.set(g, {panicking: i.panicking || c.panicking, waiting: i.waiting || !!c.wait, running: i.running || c.running, paused: i.paused || c.paused, broken: i.broken || c.broken});
   }
   rowOrder = st.rows.map(c => c.id).filter(id => !hiddenIn.has(id));
-  const sel = new Set(Date.now() - pendingAt < 600 ? [pendingSel] : qlabSel);
+  if (previewId && !st.rows.some(c => c.id === previewId)) previewId = null;      // other cue list now
+  const preview = previewId ? st.rows.find(c => c.id === previewId) : null;
+  const sel = new Set(preview ? [previewId] : Date.now() - pendingAt < 600 ? [pendingSel] : qlabSel);
+  document.getElementById("t-follow").classList.toggle("on", !preview);
   // Rows are only built again when something other than the elapsed times changed, and never
   // under a finger: the browser would lose the tap.
   const key = JSON.stringify([st.rows.map(c => ({...c, elapsed: 0, wait: c.wait && {...c.wait, elapsed: 0}, post: c.post && {...c.post, elapsed: 0}})), [...sel], st.playheadId, st.connected, [...folded]]);
@@ -1632,13 +1660,16 @@ function render(st, at = performance.now()) {
     const c = now.get(l.id), part = c && l.of ? c[l.of] : c, e = part && part.elapsed;
     if (typeof e === "number") { l.elapsed = e; showRowTime(l, l.moving && lost === null ? e + (performance.now() - at) / 1000 : e); }
   }
+  // a preview's notes come with the next poll: until then the notes shown stay
   const notes = document.getElementById("notes");
-  if (notes.textContent !== (st.notes || "")) { notes.textContent = st.notes || ""; notes.scrollTop = 0; }
+  const text = !preview ? st.notes || "" : st.previewId === previewId ? st.previewNotes || "" : notes.textContent;
+  if (notes.textContent !== text) { notes.textContent = text; notes.scrollTop = 0; }
   if (st.connected && st.notesKey !== notesKey) loadNotes();
   const focus = [...sel][0];
   if (!held && focus !== focusId) { focusId = focus; if (focus) scrollToCue(focus); }
   rowById = new Map(st.rows.map(c => [c.id, c]));
-  if (Date.now() - pendingAt < 600 && rowById.has(pendingSel)) updateWave(rowById.get(pendingSel));
+  if (preview) updateWave(previewInfo(preview));
+  else if (Date.now() - pendingAt < 600 && rowById.has(pendingSel)) updateWave(rowById.get(pendingSel));
   else updateWave(st.sel);
   wRecvAt = at;
   prefetchWaves();
@@ -1665,6 +1696,10 @@ function fitNotes() {
   const height = Math.max(60, ...[...probe.children].map(d => d.offsetHeight)) + "px";
   probe.remove();
   if (notes.style.height !== height) { notes.style.height = height; focusId = null; }      // the list may be lower now
+  // never less than that, unless the notes are very long: then they scroll
+  const panel = document.getElementById("notes-panel"), title = panel.querySelector(".title");
+  const fit = parseFloat(getComputedStyle(panel).marginTop) + title.offsetHeight + panel.offsetHeight - panel.clientHeight + parseFloat(height);
+  document.getElementById("middle").style.setProperty("--notes-fit", fit + "px");
 }
 
 function buildRows(st, sel, groups, inside) {
@@ -1755,7 +1790,8 @@ function buildRows(st, sel, groups, inside) {
   document.getElementById("rows").replaceChildren(frag);
   const list = document.getElementById("list");
   document.getElementById("middle").style.setProperty("--rows", Math.max(shown, 1));
-  list.classList.toggle("hours", st.rows.some(c => Math.max(c.duration, c.preWait, c.postWait) >= 3599.995));
+  const hours = st.rows.some(c => Math.max(c.duration, c.preWait, c.postWait) >= 3599.995);
+  if (hours !== list.classList.contains("hours")) { list.classList.toggle("hours", hours); squeezeCols(); }
   document.getElementById("total").textContent = "Total " + fmtTotal(total);
 }
 
@@ -1857,7 +1893,7 @@ function frame() {
 }
 function drawWave() {
   const cv = document.getElementById("wave-canvas");
-  const dpr = (window.devicePixelRatio || 1) * view.scale;
+  const dpr = (window.devicePixelRatio || 1) * scale;
   const W = Math.round(cv.clientWidth * dpr), H = Math.round(cv.clientHeight * dpr);
   if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
   const g = cv.getContext("2d");
@@ -1961,6 +1997,12 @@ let waveColors = {};                  // the canvas cannot use CSS variables its
 const view = Object.assign({notes: true, wave: true, scale: 1, theme: null, remaining: {pre: false, dur: false, post: false}},
                            JSON.parse(localStorage.getItem("qlabRemoteView") || "{}"));
 const MAX_WIDTH = 1000, WIDE = 900;
+// Narrowest page before the zoom that still leaves the cue names some room. Above 100%, a narrow screen
+// shows the page only as large as that allows (view.scale stays as chosen, for a wider window later).
+const MIN_WIDTH = 300;
+let scale = 1;                        // the page size in use
+function maxScale() { return Math.max(1, Math.floor(document.documentElement.clientWidth / MIN_WIDTH * 10) / 10); }
+function fitScale() { return Math.min(view.scale, maxScale()); }
 const systemLight = matchMedia("(prefers-color-scheme: light)");
 // theme: "light"/"dark" once chosen here, null = same as the system (also when that changes)
 function isLight() { return view.theme ? view.theme === "light" : systemLight.matches; }
@@ -1972,15 +2014,16 @@ function fontFactor(app) {
   box.style.cssText = "position:absolute;visibility:hidden;left:0;top:0;width:300px;font-size:100px;white-space:nowrap";
   text.textContent = "00000"; box.append(text); app.append(box);
   const ratio = zoom => { app.style.zoom = zoom; return text.getBoundingClientRect().width / box.getBoundingClientRect().width; };
-  const f = ratio(1) / ratio(view.scale);
+  const f = ratio(1) / ratio(scale);
   box.remove();
   return Math.abs(f - 1) < 0.03 ? 1 : f;
 }
 function applyView() {
   const app = document.getElementById("app");
+  scale = fitScale();
   app.style.setProperty("--font", fontFactor(app));
-  app.style.zoom = view.scale;
-  app.style.setProperty("--zoom", view.scale);        // vw units ignore the zoom
+  app.style.zoom = scale;
+  app.style.setProperty("--zoom", scale);             // vw units ignore the zoom
   app.style.maxWidth = maxWidth() + "px";
   document.getElementById("notes-panel").classList.toggle("hidden", !view.notes);
   document.getElementById("middle").classList.toggle("no-notes", !view.notes);
@@ -1992,7 +2035,8 @@ function applyView() {
     h.classList.toggle("left", view.remaining[col]);
     h.title = "Running cues: " + (view.remaining[col] ? "remaining" : "elapsed") + " time. Click to switch";
   }
-  document.getElementById("t-scale").textContent = Math.round(view.scale * 100) + "%";
+  document.getElementById("t-scale").textContent = Math.round(scale * 100) + "%";
+  document.getElementById("t-bigger").classList.toggle("at-limit", scale >= Math.min(1.5, maxScale()));
   document.documentElement.classList.toggle("light", isLight());
   document.getElementById("t-theme").title = "Switch to " + (isLight() ? "dark" : "light") + " mode";
   const css = getComputedStyle(document.documentElement);
@@ -2002,18 +2046,40 @@ function applyView() {
 }
 // Widest page, before the zoom. Below 100% it keeps filling MAX_WIDTH screen pixels; above, it grows with
 // the zoom where the window has room, so a larger page size on a laptop keeps the wait columns.
-function maxWidth() { return MAX_WIDTH / Math.min(view.scale, 1); }
+function maxWidth() { return MAX_WIDTH / Math.min(scale, 1); }
 function applyWidth() {
-  const width = Math.min(document.documentElement.clientWidth / view.scale, maxWidth());
+  if (fitScale() !== scale) return applyView();      // the window got narrower or wider: other page size, then back here
+  const width = Math.min(document.documentElement.clientWidth / scale, maxWidth());
   if (narrow !== width < 560 || wide !== width >= WIDE) rowsKey = null;
   narrow = width < 560; wide = width >= WIDE;
   document.getElementById("list").classList.toggle("wide", wide);
   document.getElementById("list").classList.toggle("narrow", narrow);
   document.getElementById("app").classList.toggle("small", narrow);
   // not in vh: Safari and Chrome disagree on what the zoom does to it
-  document.getElementById("app").style.height = (window.innerHeight / view.scale) + "px";
+  document.getElementById("app").style.height = (window.innerHeight / scale) + "px";
+  squeezeCols();
   fitNotes();
   focusId = null;                     // the list may be lower now: bring the selected cue into view again
+  alignToolbar();
+}
+// The name column gets what the others leave. When that is too little (large page size on a phone), leave out
+// the continue mode, then also the type icon. Measured, as the times are sized in ch.
+function squeezeCols() {
+  const app = document.getElementById("app"), name = document.querySelector("#list .head .c-name");
+  const steps = ["sq1", "sq2", "sq3", "sq4"];       // the last one: also less space at the sides of the page
+  app.classList.remove(...steps);
+  if (!name.offsetWidth) return;                   // hidden: measure again when it shows
+  for (let i = 0; i < steps.length && name.offsetWidth < 90; i++) {
+    app.classList.remove(...steps); app.classList.add(steps[i]);
+  }
+}
+// Theme and page size sit on the right of the bottom bar, or on the left when they had to wrap to a
+// line of their own. CSS cannot tell whether something wrapped, so measure it.
+function alignToolbar() {
+  const group = document.querySelector(".view-group");
+  group.classList.remove("wrapped");
+  const top = el => el.getBoundingClientRect().top;
+  group.classList.toggle("wrapped", top(group) > top(document.getElementById("t-notes")) + 2);
 }
 window.addEventListener("resize", applyWidth);
 function onTap(id, fn) { document.getElementById(id).addEventListener("click", fn); }
@@ -2029,8 +2095,11 @@ for (const col of ["pre", "dur", "post"]) onTap("h-" + col, () => {
   rowsKey = null;                     // also the cues that are only loaded at a time, with the next poll
   if (lost !== null) for (const l of liveRows) showRowTime(l, l.elapsed);
 });
-onTap("t-smaller", () => { view.scale = Math.max(0.5, Math.round((view.scale - 0.1) * 10) / 10); applyView(); });
-onTap("t-bigger", () => { view.scale = Math.min(1.5, Math.round((view.scale + 0.1) * 10) / 10); applyView(); });
+onTap("t-smaller", () => { view.scale = Math.max(0.5, Math.round((scale - 0.1) * 10) / 10); applyView(); });
+onTap("t-bigger", () => {
+  if (scale >= Math.min(1.5, maxScale())) return;    // at the limit: keep the size chosen for a wider window
+  view.scale = Math.min(1.5, maxScale(), Math.round((scale + 0.1) * 10) / 10); applyView();
+});
 applyView();
 requestAnimationFrame(frame);
 
@@ -2040,7 +2109,8 @@ async function poll() {
   const timer = setTimeout(() => abort.abort(), 2500);
   let st = null, locked = false;
   try {
-    const res = await fetch(api("/state"), {cache: "no-store", signal: abort.signal});
+    const res = await fetch(api("/state" + (previewId ? "?preview=" + encodeURIComponent(previewId) : "")),
+                            {cache: "no-store", signal: abort.signal});
     locked = res.status === 401;
     if (!locked) {
       st = await res.json();
@@ -2072,7 +2142,7 @@ poll();
 // click / tap on a row selects that cue in QLab
 // select a cue in QLab; shown at once, QLab's own selection takes over after a moment
 function selectCue(id) {
-  if (MONITOR) return;
+  if (MONITOR) { previewCue(id); return; }
   if (ctlLocked) { toast("Selection not sent: controls are locked"); return; }
   if (readOnly) { toast("Selection not sent: view only"); return; }
   pendingSel = id; pendingAt = Date.now(); rowsKey = null;
@@ -2082,6 +2152,18 @@ function selectCue(id) {
   }
   post("/select/" + encodeURIComponent(id), "Selection");
   if (rowById.has(id)) updateWave(rowById.get(id));   // waveform at once
+}
+// the monitor's own selection: nothing goes to QLab
+function previewCue(id) {
+  previewId = id || null; rowsKey = null;
+  if (lastState) render(lastState, stateAt);         // at once, the notes with the next poll
+}
+// off: the cue QLab has selected now stays on this page; on: follow QLab's selection again
+onTap("t-follow", () => previewCue(previewId ? null : qlabSel[0]));
+// what the waveform panel needs, from the cue's row: a cue that is not running may be loaded at a time
+function previewInfo(c) {
+  const elapsed = c.running || c.paused ? c.elapsed : (c.loaded && c.loaded.action) || 0;
+  return {...c, elapsed, running: c.running && !c.wait};
 }
 // Selecting moves QLab's playhead, so a finger only counts when it taps: not when it scrolls, and
 // not when it stops a list that is still moving. The mouse acts at once.
@@ -2149,6 +2231,7 @@ document.addEventListener("keydown", ev => {
   if (MONITOR || ctlLocked) {          // only shows: keys close what is open, nothing else
     if (openMenu) { ev.preventDefault(); openMenu.show(false); }
     else if (lockAsked() && ev.key === "Escape") { ev.preventDefault(); askLock(false); }
+    else if (MONITOR && previewId && ev.key === "Escape") { ev.preventDefault(); previewCue(null); }
     return;
   }
   if (!openMenu && document.getElementById("app").classList.contains("loading")) return;     // greyed out: no GO
@@ -2362,6 +2445,9 @@ def make_handler(hub, waveforms, login):
                 self._send(401, b"log in first")
             elif path == "/state":
                 state = dict(hub.state(query.get("ws")), now=time.monotonic())
+                preview, w = query.get("preview"), hub.get(query.get("ws"))
+                if preview and w and CUE_ID_RE.fullmatch(preview):     # a cue the monitor looks at, not QLab's
+                    state.update(previewId=preview, previewNotes=w.poller.notes_of(preview))
                 self._send(200, json.dumps(state).encode("utf-8"), "application/json")
             elif path == "/notes":
                 w = hub.get(query.get("ws"))

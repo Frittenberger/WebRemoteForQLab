@@ -54,7 +54,10 @@ so still use a network you trust.
 
 To only watch the show, open `http://<IP of the Mac>:8080/monitor`. It shows the
 same page without any controls, and it cannot control the show even with its
-address changed. It needs no passcode, unless you set one for it:
+address changed. It shows the cue selected in QLab while "Follow QLab" is lit.
+Tapping a cue, or that button, shows a cue's notes and waveform on that page
+only, without moving QLab's selection or playhead. "Follow QLab" (or Esc) goes
+back. It needs no passcode, unless you set one for it:
 
 ```
 python3 WebRemoteForQLab.py --host 0.0.0.0 --web-passcode <passcode> --web-monitor-passcode <passcode>
