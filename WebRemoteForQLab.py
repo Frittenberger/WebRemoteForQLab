@@ -17,10 +17,10 @@ Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
 If the QLab workspace has an OSC passcode, pass it with --qlab-passcode 1234
 (each connection logs in with /connect, and with the passcode if that is not enough). Without it, the page asks for it when QLab
 needs one, and the passcode then counts for that workspace until the script stops.
---web-control-passcode <passcode> is separate: the page with controls then asks for it before it shows
-or does anything. A link with ?passcode=<passcode> logs in by itself. It does not close /monitor.
+--web-control-passcode <control passcode> is separate: the page with controls then asks for it before it shows
+or does anything. A link with ?passcode=<control passcode> logs in by itself. It does not close /monitor.
 /monitor shows the same page without any controls, to anyone who can reach it. Only
---web-monitor-passcode <passcode> makes it ask too. Its login never allows controlling. A lock button
+--web-monitor-passcode <monitor passcode> makes it ask too. Its login never allows controlling. A lock button
 on the page with controls blocks them on that device until it is unlocked.
 
 QLab has no OSC query for waveforms, so the waveform is read from the cue's media
@@ -2894,7 +2894,7 @@ def main():
     if len(sys.argv) == 1:                   # started without arguments: say what is possible
         print(f"Web Remote for QLab is running.\n"
               f"To use it from other devices, stop it and start it with --host 0.0.0.0\n"
-              f"(add --web-control-passcode <passcode> to protect the page),\n"
+              f"(add --web-control-passcode <control passcode> to protect the page),\n"
               f"then open http://{lan_address() or '<IP of this Mac>'}:{args.port} there.\n"
               f"All options: --help. Stop with Ctrl+C.", flush=True)
     # both pages, with their passcode in the address if there is one: such a link logs in by itself
