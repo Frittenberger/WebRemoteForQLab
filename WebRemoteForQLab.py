@@ -1043,17 +1043,19 @@ PAGE = r"""<!DOCTYPE html>
 
   /* cue list, styled after QLab's main list */
   /* Each row is its own grid (as in v6 - selecting by tap works on the iPad).
-     The duration column is sized in "ch" (width of one digit of the current font), so it always
-     fits "00:00.00" whatever the page size or the iPad's minimum font size (dots and colons
-     are narrower than 1ch); the name column gives way, never the times.
-     .hours: a time of one hour or more. */
+     Times and numbers get what their widest text needs in the font in use, measured by fitCols() (--tw: the
+     durations, --tww: pre- and post-waits, --nw: the cue numbers); the name column gives way, never the times.
+     The "ch" values are only for the moment before that. */
   .list { border:1px solid var(--line); border-radius:6px; overflow:hidden; background:var(--row-b);
-          position:relative; --dur:calc(8ch + var(--pad)); --w:0px; --type:26px; --auto:38px;
-          --pad:24px; --num:calc(4ch + 26px); }
-  .list.hours { --dur:calc(10ch + var(--pad)); }
+          position:relative; --dur:calc(var(--tw, 8ch) + var(--pad)); --w:0px; --type:26px; --auto:38px;
+          --pad:20px; --npad:14px; --num:calc(var(--nw, 4ch) + var(--npad)); }
   /* .wide: room for the columns with the pre-wait and post-wait */
-  .list.wide { --w:calc(8ch + var(--pad)); }
-  .list.wide.hours { --w:calc(10ch + var(--pad)); }
+  .list.wide { --w:calc(var(--tww, 8ch) + var(--pad)); }
+  .col-probe { position:absolute; left:0; top:0; visibility:hidden; white-space:pre; }
+  .col-probe > div { width:max-content; }
+  .col-probe > .ref { width:100px; height:1px; }
+  .col-probe .t { font-size:calc(13px * var(--font)); font-variant-numeric:tabular-nums; }
+  .col-probe .n { font-size:calc(14px * var(--font)); font-variant-numeric:tabular-nums; }
   .w-col { display:none !important; }
   .list.wide .w-col { display:flex !important; }
   .list.wide .cols { grid-template-columns:14px 26px var(--type) var(--num) minmax(0,1fr) var(--w) var(--dur) var(--w) var(--auto); }
@@ -1061,7 +1063,7 @@ PAGE = r"""<!DOCTYPE html>
      then less space around numbers and times */
   :is(.sq1, .sq2, .sq3, .sq4) .list { --auto:0px; }
   :is(.sq2, .sq3, .sq4) .list { --type:0px; }
-  :is(.sq3, .sq4) .list { --pad:10px; --num:calc(4ch + 10px); }
+  :is(.sq3, .sq4) .list { --pad:12px; --npad:8px; }
   :is(.sq1, .sq2, .sq3, .sq4) .c-auto, :is(.sq2, .sq3, .sq4) .c-type { visibility:hidden; overflow:hidden; padding:0; }
   #app.sq4 { padding-left:calc(6px + env(safe-area-inset-left, 0px)); padding-right:calc(6px + env(safe-area-inset-right, 0px)); }
   #list { min-height:0; overflow-y:auto; }
@@ -1071,10 +1073,10 @@ PAGE = r"""<!DOCTYPE html>
           font-size:calc(14px * var(--font)); }   /* same font size as the rows, so the ch-based columns line up */
   .head > div { font-size:calc(13px * var(--font)); padding:0 6px; border-left:1px solid var(--line); height:100%; display:flex; align-items:center; }
   .head > div:nth-child(-n+3) { border-left:none; }
-  .head > :is(.c-num, .c-name) { overflow:hidden; white-space:nowrap; }      /* the heading never runs into the next column */
+  .head > :is(.c-num, .c-name, .c-dur) { overflow:hidden; white-space:nowrap; }      /* the heading never runs into the next column */
   .head .c-num { justify-content:safe center; }          /* too narrow: cut at the end, not at both sides */
   /* a tap switches the column between elapsed and remaining time, with the arrows QLab uses for it */
-  .head .c-dur { justify-content:center; gap:5px; cursor:pointer; white-space:nowrap; user-select:none;
+  .head .c-dur { justify-content:safe center; gap:5px; cursor:pointer; white-space:nowrap; user-select:none;
                  -webkit-user-select:none; touch-action:manipulation; }
   .head .c-dur svg { flex:none; width:11px; height:11px; stroke-width:5; color:var(--text); }
   .head .c-dur.left svg { transform:scaleX(-1); }
@@ -1192,7 +1194,7 @@ PAGE = r"""<!DOCTYPE html>
   .monitor .buttons, .monitor #t-seek, .monitor #t-lock, .monitor .ask, .monitor #qlab-pass,
   .monitor #qlab-pass-msg, .monitor #list-menu .menu-arrow { display:none !important; }
   #t-follow { display:none; }
-  .monitor #t-follow { display:flex; }
+  .monitor #t-follow, .ctl-locked #t-follow { display:flex; }
   #qlab-pass-hint { display:none; margin-top:10px; font-size:calc(15px * var(--font)); }
   .monitor #qlab-pass-hint { display:block; }
   .toolbar { position:relative; margin-top:12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
@@ -1245,7 +1247,7 @@ PAGE = r"""<!DOCTYPE html>
   <div id="list-box">
   <div class="list" id="list">
     <div class="cols head"><div></div><div></div><div class="c-type"></div>
-      <div class="c-num">Number</div><div class="c-name">Name</div><div class="c-dur w-col" id="h-pre">Pre-wait<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur" id="h-dur">Duration<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur w-col" id="h-post">Post-wait<svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-auto" title="Continue mode"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.5"/><path d="M12 6.5V22M6 16l6 6 6-6"/></svg></div></div>
+      <div class="c-num"><span data-short="No.">Number</span></div><div class="c-name">Name</div><div class="c-dur w-col" id="h-pre"><span data-short="Pre">Pre-wait</span><svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur" id="h-dur"><span data-short="Dur.">Duration</span><svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur w-col" id="h-post"><span data-short="Post">Post-wait</span><svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-auto" title="Continue mode"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.5"/><path d="M12 6.5V22M6 16l6 6 6-6"/></svg></div></div>
     <div id="rows"></div>
   </div>
   <div id="lost"><div><div id="lost-text"></div><div id="lost-sub"></div>
@@ -1585,8 +1587,9 @@ function renderMenus(st) {
 }
 
 let pendingSel = null, pendingAt = 0;
-// Monitor: a tapped cue shows its notes and waveform on this page only; QLab's selection and playhead
-// stay as they are. "Follow QLab" (lit while it does, the default) shows QLab's selection again.
+// Monitor, and controls locked: a tapped cue shows its notes and waveform on this page only; QLab's
+// selection and playhead stay as they are. "Follow QLab" (lit while it does, the default) shows QLab's
+// selection again. Unlocking always ends it: with controls, blue is what QLab has selected.
 let previewId = null;
 let qlabSel = [], rowOrder = [];      // QLab's selection and the cue order, from the last poll
 let liveRows = [], stateAt = 0;       // running/paused rows, updated every frame
@@ -1790,8 +1793,12 @@ function buildRows(st, sel, groups, inside) {
   document.getElementById("rows").replaceChildren(frag);
   const list = document.getElementById("list");
   document.getElementById("middle").style.setProperty("--rows", Math.max(shown, 1));
-  const hours = st.rows.some(c => Math.max(c.duration, c.preWait, c.postWait) >= 3599.995);
-  if (hours !== list.classList.contains("hours")) { list.classList.toggle("hours", hours); squeezeCols(); }
+  // what the time and number columns must fit: measured again when it changes
+  const longest = Math.max(0, ...st.rows.map(c => c.duration || 0)), longestWait = Math.max(0, ...st.rows.map(c => Math.max(c.preWait || 0, c.postWait || 0)));
+  const fits = {time: fmt(longest).replace(/\d/g, "0"), wait: fmt(longestWait).replace(/\d/g, "0"),
+                numbers: [...new Set(st.rows.map(c => String(c.number || "")))]};
+  const fitsKey = JSON.stringify(fits);
+  if (fitsKey !== colsKey) { colsKey = fitsKey; colTexts = fits; fitCols(); }
   document.getElementById("total").textContent = "Total " + fmtTotal(total);
 }
 
@@ -1968,6 +1975,7 @@ function applyLock() {
   b.classList.toggle("on", ctlLocked);
   b.title = ctlLocked ? "Controls locked. Click to unlock" : "Lock the controls on this device";
   if (ctlLocked) { seekOn = false; applySeek(); askSeek(false); for (const m of menus) m.show(false); }
+  else if (previewId) previewCue(null);              // controls again: show what QLab has selected
   if (lastState) renderMenus(lastState);
 }
 document.getElementById("t-lock").addEventListener("click", () => askLock(!lockAsked()));
@@ -2057,10 +2065,41 @@ function applyWidth() {
   document.getElementById("app").classList.toggle("small", narrow);
   // not in vh: Safari and Chrome disagree on what the zoom does to it
   document.getElementById("app").style.height = (window.innerHeight / scale) + "px";
-  squeezeCols();
+  fitCols();
   fitNotes();
   focusId = null;                     // the list may be lower now: bring the selected cue into view again
   alignToolbar();
+}
+// Times and cue numbers: as wide as their widest text in the font in use. Measured against a box of
+// known width, so the zoom and the iPad's own text scaling are included. Then the name, then the headings.
+let colsKey = null, colTexts = {time: "00:00.00", wait: "00:00.00", numbers: ["0000"]};
+function fitCols() {
+  const list = document.getElementById("list"), probe = el("div", "col-probe"), ref = el("div", "ref");
+  const span = (cls, text) => { const s = el("div", cls); s.textContent = text; probe.append(s); return s; };
+  const time = span("t", colTexts.time), wait = span("t", colTexts.wait);
+  const most = span("n", "00000000"), least = span("n", "000");        // numbers: at least 3 digits wide, at most 8
+  const nums = colTexts.numbers.map(t => span("n", t));
+  probe.append(ref); list.append(probe);
+  const px = ref.getBoundingClientRect().width / 100;
+  if (px > 0) {
+    const w = e => e.getBoundingClientRect().width / px;
+    const nw = Math.min(w(most), Math.max(w(least), ...nums.map(w)));
+    list.style.setProperty("--tw", Math.ceil(w(time) + 1) + "px");
+    list.style.setProperty("--tww", Math.ceil(w(wait) + 1) + "px");
+    list.style.setProperty("--nw", Math.ceil(nw + 1) + "px");
+  }
+  probe.remove();
+  squeezeCols();
+  fitHeads();
+}
+// a heading that does not fit its column takes its short form
+function fitHeads() {
+  for (const s of document.querySelectorAll("#list .head span[data-short]")) {
+    const cell = s.parentElement;
+    if (!s.dataset.long) s.dataset.long = s.textContent;
+    s.textContent = s.dataset.long;
+    if (cell.offsetWidth && cell.scrollWidth > cell.clientWidth + 1) s.textContent = s.dataset.short;
+  }
 }
 // The name column gets what the others leave. When that is too little (large page size on a phone), leave out
 // the continue mode, then also the type icon. Measured, as the times are sized in ch.
@@ -2142,8 +2181,7 @@ poll();
 // click / tap on a row selects that cue in QLab
 // select a cue in QLab; shown at once, QLab's own selection takes over after a moment
 function selectCue(id) {
-  if (MONITOR) { previewCue(id); return; }
-  if (ctlLocked) { toast("Selection not sent: controls are locked"); return; }
+  if (MONITOR || ctlLocked) { previewCue(id); return; }
   if (readOnly) { toast("Selection not sent: view only"); return; }
   pendingSel = id; pendingAt = Date.now(); rowsKey = null;
   for (const o of document.querySelectorAll("#rows .row")) {
@@ -2231,7 +2269,7 @@ document.addEventListener("keydown", ev => {
   if (MONITOR || ctlLocked) {          // only shows: keys close what is open, nothing else
     if (openMenu) { ev.preventDefault(); openMenu.show(false); }
     else if (lockAsked() && ev.key === "Escape") { ev.preventDefault(); askLock(false); }
-    else if (MONITOR && previewId && ev.key === "Escape") { ev.preventDefault(); previewCue(null); }
+    else if (previewId && ev.key === "Escape") { ev.preventDefault(); previewCue(null); }
     return;
   }
   if (!openMenu && document.getElementById("app").classList.contains("loading")) return;     // greyed out: no GO

@@ -89,7 +89,10 @@ Other options: `--port` (web page port, default 8080), `--qlab-host` and
 - The padlock in the bottom bar locks the controls on this device, after a
   confirmation: no GO, STOP, PANIC, selection or cue list changes, also not from
   the keyboard. Choosing another workspace still works, as it only changes what
-  the page shows. Unlocking asks again. The lock stays after a reload, but not after the script was restarted.
+  the page shows. Tapping a cue then only shows its notes and waveform on this
+  device, as on the monitor page, with "Follow QLab" to go back. Unlocking asks
+  again and shows QLab's selection again. The lock stays after a reload, but not
+  after the script was restarted.
 
 <img src="docs/screenshot-compact.png" alt="Compact view at 80% with a folded group, the workspace menu, pre-wait and post-wait columns, notes hidden and Seek switched on" width="600">
 
