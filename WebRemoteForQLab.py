@@ -14,7 +14,7 @@ With several workspaces open in QLab, the workspace name becomes a menu. Each
 browser controls the one chosen there, independently of other browsers.
 Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
 
-If the QLab workspace has an OSC passcode, pass it with --passcode 1234
+If the QLab workspace has an OSC passcode, pass it with --qlab-passcode 1234
 (each connection logs in with /connect <passcode>). Without it, the page asks for it when QLab
 needs one, and the passcode then counts for that workspace until the script stops.
 --web-control-passcode <passcode> is separate: the page with controls then asks for it before it shows
@@ -1296,7 +1296,7 @@ PAGE = r"""<!DOCTYPE html>
   </div>
   <div id="toast" class="hidden"></div>
   <div class="info"><div id="list-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Cue List:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div><div id="clock"></div><div id="total"></div></div>
-  <div id="readonly">View only: QLab's passcode for this remote only allows viewing. Start it with another one (--passcode).</div>
+  <div id="readonly">View only: QLab's passcode for this remote only allows viewing. Start it with another one (--qlab-passcode).</div>
   <div id="middle">
   <div id="list-box">
   <div class="list" id="list">
@@ -2808,7 +2808,7 @@ def qlab_problems(host, port, passcode):
             elif not conn.can_control:
                 problems.append(f"{name}: QLab only allows viewing. GO, STOP and PANIC will not work.")
         except PasscodeError as e:
-            problems.append(f"{name}: {e}. Enter it in the web page or start with --passcode.")
+            problems.append(f"{name}: {e}. Enter it in the web page or start with --qlab-passcode.")
         except (OSError, ValueError) as e:
             problems.append(f"{name}: {connection_problem(e, host, port)}")
         finally:
@@ -2817,7 +2817,7 @@ def qlab_problems(host, port, passcode):
 
 
 def report_qlab(args):
-    problems = qlab_problems(args.qlab_host, args.qlab_port, args.passcode)
+    problems = qlab_problems(args.qlab_host, args.qlab_port, args.qlab_passcode)
     if problems:
         print("\nThe remote is running, but there is a problem with QLab:\n  " + "\n  ".join(problems) +
               "\nThe page connects by itself once QLab is ready. "
@@ -2840,28 +2840,32 @@ def main():
     ap.add_argument("--port", type=port_number, default=8080, help="web page port. Default 8080")
     ap.add_argument("--qlab-host", default="127.0.0.1", help="QLab machine. Default 127.0.0.1")
     ap.add_argument("--qlab-port", type=port_number, default=53000, help="QLab OSC port. Default 53000")
-    ap.add_argument("--passcode", default=None,
+    ap.add_argument("--qlab-passcode", default=None,
                     help="QLab OSC passcode, if the workspace has one "
                          "(Workspace Settings > Network). Without it, the page asks for it. Default: none")
     ap.add_argument("--web-control-passcode", type=web_passcode, default=None,
                     help="ask for this passcode on the page with controls. Separate from the QLab one. Default: none")
+    ap.add_argument("--passcode", default=None, dest="old_passcode", help=argparse.SUPPRESS)     # the old names:
     ap.add_argument("--web-passcode", type=web_passcode, default=None, dest="old_web_passcode",
-                    help=argparse.SUPPRESS)       # the old name: still works, with a warning
+                    help=argparse.SUPPRESS)       # still work, with a note
     ap.add_argument("--web-monitor-passcode", type=web_passcode, default=None,
                     help="ask for this passcode on /monitor, the page that only shows. "
                          "Default: none, anyone who can reach the page may watch")
     ap.add_argument("--no-browser", action="store_true", help="do not open the page in the browser")
     args = ap.parse_args()
-    if args.old_web_passcode is not None:
-        if args.web_control_passcode is not None:
-            ap.error("--web-passcode is the old name of --web-control-passcode: give only one of them")
-        print("Note: --web-passcode has been renamed to --web-control-passcode. It still works, "
-              "but please use the new name.", file=sys.stderr, flush=True)
-        args.web_control_passcode = args.old_web_passcode
+    for old, new in (("--web-passcode", "--web-control-passcode"), ("--passcode", "--qlab-passcode")):
+        given, dest = getattr(args, "old_" + old[2:].replace("-", "_")), new[2:].replace("-", "_")
+        if given is None:
+            continue
+        if getattr(args, dest) is not None:
+            ap.error(f"{old} is the old name of {new}: give only one of them")
+        print(f"Note: {old} has been renamed to {new}. It still works, but please use the new name.",
+              file=sys.stderr, flush=True)
+        setattr(args, dest, given)
 
     local = "127.0.0.1" if args.host == "0.0.0.0" else args.host
     waveforms = Waveforms()
-    hub = Hub(args.qlab_host, args.qlab_port, args.passcode, waveforms)
+    hub = Hub(args.qlab_host, args.qlab_port, args.qlab_passcode, waveforms)
     try:
         if port_taken(local, args.port):     # macOS would let two servers share the port
             raise OSError(errno.EADDRINUSE, "in use")

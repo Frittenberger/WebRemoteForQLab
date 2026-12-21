@@ -33,7 +33,7 @@ first unlocks the workspace for all devices until the script stops. You can also
 give it at the start:
 
 ```
-python3 WebRemoteForQLab.py --passcode 1234
+python3 WebRemoteForQLab.py --qlab-passcode 1234
 ```
 
 To use it from another device (tablet, phone or computer), start it on your Mac
@@ -68,8 +68,20 @@ python3 WebRemoteForQLab.py --host 0.0.0.0 --web-control-passcode <passcode> --w
 
 Without `--web-control-passcode`, the page with controls stays open to everyone.
 
-Other options: `--port` (web page port, default 8080), `--qlab-host` and
-`--qlab-port` (default 127.0.0.1 and 53000). Run with `--help` for details.
+### All options
+
+| Option | What it does | Default |
+|---|---|---|
+| `--host` | Address the web page listens on. `0.0.0.0` = whole network | `127.0.0.1` (this Mac only) |
+| `--port` | Port of the web page | `8080` |
+| `--web-control-passcode` | Passcode for the page with controls | none |
+| `--web-monitor-passcode` | Passcode for `/monitor` | none |
+| `--qlab-passcode` | OSC passcode of QLab, tried on every open workspace | none, the page asks for it |
+| `--qlab-host` | Machine that runs QLab | `127.0.0.1` (this Mac) |
+| `--qlab-port` | OSC port of QLab | `53000` |
+| `--no-browser` | Do not open the page in the browser at the start | off |
+
+`--help` shows this list in the terminal.
 
 ## Usage
 
