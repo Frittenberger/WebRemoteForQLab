@@ -46,6 +46,7 @@ import argparse
 import ctypes
 import ctypes.util
 import errno
+import gzip
 import hashlib
 import hmac
 import json
@@ -71,6 +72,8 @@ WORKSPACE_IDLE = 10.0      # stop polling a workspace no page has asked for in t
 STALE_AFTER = 3.0          # seconds without a finished sweep until QLab counts as not responding
 COMMAND_EXPIRES = 1.0      # seconds after the button press; a later GO is dropped, never sent late
 REPLY_TIMEOUT = 1.0        # seconds to wait for one reply
+BROWSER_TIMEOUT = 10.0     # seconds without a sign of life until a browser's connection is closed
+COMPRESS_FROM = 1000       # bytes; shorter answers are sent as they are
 
 LOGIN_TRIES = 5            # wrong web passcodes from one address until it has to wait
 LOGIN_WAIT = 30.0          # seconds it then has to wait
@@ -843,17 +846,28 @@ def decode_ffmpeg(path):
     if not exe:
         raise LookupError("ffmpeg not installed")
     # the first sound track, as macOS reads it and QLab plays it unless told otherwise
-    proc = subprocess.run([exe, "-nostdin", "-loglevel", "error", "-i", path, "-map", "0:a:0", "-ac", "1",
-                           "-ar", str(DECODE_RATE), "-f", "s16le", "-"],
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if proc.returncode != 0 or not proc.stdout:
-        raise ValueError("No audio in this file")
-    samples = array("h")
-    samples.frombytes(proc.stdout[:len(proc.stdout) - len(proc.stdout) % 2])
-    if sys.byteorder == "big":
-        samples.byteswap()
+    proc = subprocess.Popen([exe, "-nostdin", "-loglevel", "error", "-i", path, "-map", "0:a:0", "-ac", "1",
+                             "-ar", str(DECODE_RATE), "-f", "s16le", "-"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     env = bytearray()
-    envelope_of(samples, 1, env)
+    size = DECODE_RATE // ENV_RATE * 2 * 256         # bytes: whole envelope steps, so only the last read has a rest
+    try:
+        while True:                                  # piece by piece: an hour of audio is 58 MB
+            data = proc.stdout.read(size)
+            samples = array("h")
+            samples.frombytes(data[:len(data) - len(data) % 2])
+            if sys.byteorder == "big":
+                samples.byteswap()
+            envelope_of(samples, 1, env)
+            if len(data) < size:
+                break
+        failed = proc.wait() != 0
+    finally:
+        proc.kill()                                  # does nothing if it has ended
+        proc.stdout.close()
+        proc.wait()
+    if failed or not env:
+        raise ValueError("No audio in this file")
     return bytes(env)
 
 
@@ -1071,7 +1085,9 @@ PAGE = r"""<!DOCTYPE html>
   .loading #lost-sub { display:none; }
   /* QLab passcode, when the workspace needs one: whoever enters it first unlocks it for every page */
   /* number pad; tapping the field instead brings up the device's keyboard */
-  .needs-pass #middle { --list-min:500px !important; }      /* room for the pad */
+  /* It has the whole page below the workspace menu, as nothing else can be used meanwhile */
+  .needs-pass #lost { position:fixed; inset:60px 0 0; padding:0 8px 8px; overflow:auto; }
+  .needs-pass #lost > div { margin:auto; }
   /* QLab passcode needed, or the workspace still loading: only the pad and the workspace menu can be
      used (another workspace may be ready). A cover over the rest dims it and takes the taps. Not a
      filter on the buttons: Safari did not always repaint them when it was taken off again */
@@ -1086,8 +1102,9 @@ PAGE = r"""<!DOCTYPE html>
                      font-size:max(16px, calc(20px * var(--font))); text-align:center; letter-spacing:4px;
                      user-select:text; -webkit-user-select:text; }
   #qlab-pass input:placeholder-shown { letter-spacing:0; }
-  .pad { display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; margin-top:10px; }
-  .pad button { height:56px; border-radius:8px; border:1px solid rgba(255,255,255,.5); background:rgba(255,255,255,.14);
+  .pad { display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; margin:10px auto 0;
+         max-width:clamp(204px, calc((var(--page-h, 900px) - 356px) * .74), 340px); }      /* square keys, smaller on a short screen */
+  .pad button { aspect-ratio:1; min-width:0; padding:0; border-radius:8px; border:1px solid rgba(255,255,255,.5); background:rgba(255,255,255,.14);
                 color:#fff; font:inherit; font-size:calc(22px * var(--font)); font-weight:600; cursor:pointer;
                 user-select:none; -webkit-user-select:none; touch-action:manipulation; }
   .pad [data-key="del"] { grid-column:1; }
@@ -2009,41 +2026,44 @@ function frame() {
   if (view.wave) drawWave();
   requestAnimationFrame(frame);
 }
+let drawn = "", drawnData = null, drawnAt = 0;      // what the canvas shows, and since when
+function setText(e, text) { if (e.textContent !== text) e.textContent = text; }
 function drawWave() {
   const cv = document.getElementById("wave-canvas");
   const dpr = (window.devicePixelRatio || 1) * scale;
   const W = Math.round(cv.clientWidth * dpr), H = Math.round(cv.clientHeight * dpr);
+  const tEl = document.getElementById("wave-time");
+  const pos = wavePos(), dur = wSel && typeof wSel.duration === "number" ? wSel.duration : 0;
+  setText(tEl, wSel ? fmt(pos) + "  -" + fmt(Math.max(dur - pos, 0)) : "");
+  let frac = 0;
+  if (wSel && wData) frac = Math.max(0, Math.min(1, pos * (wSel.rate || 1) / ((wData.end - wData.start) || 1)));
+  else if (dur > 0) frac = Math.max(0, Math.min(1, pos / dur));
+  const played = Math.ceil(frac * W), x0 = Math.round(frac * (W - 2 * dpr));      // columns played, playhead
+  // Only drawn when something on it changes, which is a few times a second in a long cue. Once a second
+  // anyway, in case the browser threw the picture away (iPad in the background).
+  const key = [W, H, dpr, !!wSel, dur > 0, played, x0, waveColors.line, waveColors.rest, waveColors.played, waveColors.pos].join();
+  if (key === drawn && wData === drawnData && performance.now() - drawnAt < 1000) return;
+  drawn = key; drawnData = wData; drawnAt = performance.now();
   if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
   const g = cv.getContext("2d");
   g.clearRect(0, 0, W, H);
-  const tEl = document.getElementById("wave-time");
-  if (!wSel) { tEl.textContent = ""; return; }
-
-  const pos = wavePos();
-  const dur = typeof wSel.duration === "number" ? wSel.duration : 0;
-  tEl.textContent = fmt(pos) + "  -" + fmt(Math.max(dur - pos, 0));
+  if (!wSel) return;
 
   const mid = H / 2;
-  let frac = 0;
   if (wData) {                             // without a waveform there is a message here instead
     g.fillStyle = waveColors.line; g.fillRect(0, Math.round(mid), W, Math.max(1, Math.round(dpr)));   // centre line
-    const len = (wData.end - wData.start) || 1;
-    frac = Math.max(0, Math.min(1, pos * (wSel.rate || 1) / len));
-    const P = wData.peaks, n = P.length, playedX = frac * W;
+    const P = wData.peaks, n = P.length;
     for (let x = 0; x < W; x++) {
       const i0 = Math.floor(x * n / W), i1 = Math.max(Math.floor((x + 1) * n / W), i0 + 1);
       let m = 0;
       for (let i = i0; i < i1 && i < n; i++) if (P[i] > m) m = P[i];
       const h = Math.max(1, (m / 255) * (mid - 4 * dpr));
-      g.fillStyle = x < playedX ? waveColors.played : waveColors.rest;
+      g.fillStyle = x < played ? waveColors.played : waveColors.rest;
       g.fillRect(x, mid - h, 1, h * 2);
     }
-  } else if (dur > 0) {
-    frac = Math.max(0, Math.min(1, pos / dur));
   }
   if (wData || dur > 0) {                  // playhead
-    const x = Math.round(frac * (W - 2 * dpr));
-    g.fillStyle = waveColors.pos; g.fillRect(x, 0, Math.max(2, Math.round(2 * dpr)), H);
+    g.fillStyle = waveColors.pos; g.fillRect(x0, 0, Math.max(2, Math.round(2 * dpr)), H);
   }
 }
 
@@ -2175,6 +2195,7 @@ function applyWidth() {
   document.getElementById("app").classList.toggle("small", narrow);
   // not in vh: Safari and Chrome disagree on what the zoom does to it
   document.getElementById("app").style.height = (window.innerHeight / scale) + "px";
+  document.getElementById("app").style.setProperty("--page-h", (window.innerHeight / scale) + "px");
   fitCols();
   fitNotes();
   focusId = null;                     // the list may be lower now: bring the selected cue into view again
@@ -2551,9 +2572,11 @@ class WebLogin:
 
 
 class WebServer(ThreadingHTTPServer):
+    request_queue_size = 128                 # devices connecting at the same moment; with Python's 5 some are refused
+
     def handle_error(self, request, client_address):
-        """A browser that went away mid-answer (reload, closed tab, iPad asleep) is no error."""
-        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+        """A browser that went away mid-answer (reload, closed tab, iPad asleep, no Wi-Fi) is no error."""
+        if isinstance(sys.exc_info()[1], OSError):
             return
         super().handle_error(request, client_address)
 
@@ -2575,10 +2598,21 @@ def host_allowed(header, own):
     return bool(host) and ("." not in host or host.endswith(LOCAL_NAMES) or host in own)
 
 
+def takes_gzip(header):
+    """Does this Accept-Encoding header allow gzip? "gzip;q=0" means no."""
+    for part in (header or "").lower().split(","):
+        name, _, quality = part.partition(";")
+        if name.strip() == "gzip":
+            return not re.fullmatch(r"\s*q\s*=\s*0(\.0*)?\s*", quality)
+    return False
+
+
 def make_handler(hub, waveforms, login, own_names=()):
     qlab_tries = Tries()                     # QLab passcodes entered in the page
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = BROWSER_TIMEOUT            # else a device that lost its Wi-Fi keeps a thread and a socket for good
+
         def log_message(self, fmt, *args):   # keep the console quiet
             pass
 
@@ -2587,6 +2621,11 @@ def make_handler(hub, waveforms, login, own_names=()):
             if cookie:
                 self.send_header("Set-Cookie", cookie + "; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict")
             self.send_header("Content-Type", ctype)
+            if len(body) >= COMPRESS_FROM:   # the state of a long cue list, five times a second for every page
+                self.send_header("Vary", "Accept-Encoding")
+                if takes_gzip(self.headers.get("Accept-Encoding")):
+                    body = gzip.compress(body, compresslevel=1, mtime=0)      # level 1: fast, and small enough
+                    self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Frame-Options", "DENY")         # no other website may show the page inside its own
