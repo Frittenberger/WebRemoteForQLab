@@ -17,11 +17,11 @@ Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
 If the QLab workspace has an OSC passcode, pass it with --passcode 1234
 (each connection logs in with /connect <passcode>). Without it, the page asks for it when QLab
 needs one, and the passcode then counts for that workspace until the script stops.
---web-passcode <passcode> is separate: the web page then asks for it before it shows or does anything.
-A link with ?passcode=<passcode> logs in by itself.
-/monitor shows the same page without any controls, for anyone (or with --web-monitor-passcode
-<passcode> only after that one). Its login never allows controlling. A lock button on the page
-with controls blocks them on that device until it is unlocked.
+--web-control-passcode <passcode> is separate: the page with controls then asks for it before it shows
+or does anything. A link with ?passcode=<passcode> logs in by itself. It does not close /monitor.
+/monitor shows the same page without any controls, to anyone who can reach it. Only
+--web-monitor-passcode <passcode> makes it ask too. Its login never allows controlling. A lock button
+on the page with controls blocks them on that device until it is unlocked.
 
 QLab has no OSC query for waveforms, so the waveform is read from the cue's media
 file (path from /cue_id/<id>/fileTarget). Files are decoded in memory with macOS's
@@ -46,6 +46,7 @@ import argparse
 import ctypes
 import ctypes.util
 import errno
+import hashlib
 import hmac
 import json
 import os
@@ -58,6 +59,7 @@ import socket
 import subprocess
 import threading
 import time
+import traceback
 import webbrowser
 from array import array
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -316,9 +318,19 @@ EMPTY_STATE = {"connected": False, "loading": False, "error": "", "playheadId": 
                "rows": [], "sel": None, "lists": [], "listId": None, "readOnly": False}
 
 
+MEDIA_KEY_SALT = secrets.token_bytes(16)
+
+
 def media_key(media):
-    return "%s|%s|%s|%s" % (media.get("file", ""), media.get("start", 0), media.get("end", 0),
-                            media.get("rate", 1))
+    """The same for cues that share a waveform. A fingerprint, because every page gets it and file
+    paths must not leave this machine; salted, so that a guessed path cannot be checked against it."""
+    text = "%s|%s|%s|%s" % (media.get("file", ""), media.get("start", 0), media.get("end", 0), media.get("rate", 1))
+    return hashlib.sha256(MEDIA_KEY_SALT + text.encode("utf-8", "surrogatepass")).hexdigest()[:20]
+
+
+def report_unexpected(what):
+    """Something nobody thought of: say so in the terminal, the caller carries on."""
+    print(f"Unexpected problem while {what}, trying again:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
 
 
 class Poller(threading.Thread):
@@ -339,6 +351,7 @@ class Poller(threading.Thread):
         self.selected = []   # selected cues of the last sweep
         self.all_notes = {"key": "", "notes": []}      # the different notes in the list, see GET /notes
         self.sweeps = 0
+        self.reported = False
         self.wake = threading.Event()        # set: try again now (a passcode was entered)
 
     def data(self, address):
@@ -543,6 +556,15 @@ class Poller(threading.Thread):
                 with self.state_lock:
                     self.state = dict(self.state, connected=False, loading=False, error="")
                 time.sleep(1.0)
+            except Exception:                # e.g. an answer of an unknown kind: must not end the polling for good
+                if not self.reported:
+                    self.reported = True     # once is enough, this can repeat every second
+                    report_unexpected("reading the workspace")
+                self.qlab.close()
+                self.static = {}             # read everything again: the odd value may be in here
+                with self.state_lock:
+                    self.state = dict(self.state, connected=False, loading=False, error="Unexpected answer from QLab")
+                time.sleep(1.0)
         self.qlab.close()
 
     def snapshot(self):
@@ -562,7 +584,22 @@ class Workspace:
         self.qlab = QLabConnection(hub.host, hub.port, passcode, wid)
         self.poller = Poller(QLabConnection(hub.host, hub.port, passcode, wid), hub.waveforms)
         self.used = time.monotonic()
+        self.panic_lock = threading.Lock()
+        self.panic_at = 0.0                  # when PANIC was last pressed, on any device
         self.poller.start()
+
+    def panic_pressed(self, at):
+        with self.panic_lock:
+            self.panic_at = max(self.panic_at, min(at, time.monotonic()))
+
+    def go(self, at):
+        """Send a GO that was pressed at this time. False if PANIC was pressed after it: a GO that was
+        slow on the way must not start a cue right after everything was stopped."""
+        with self.panic_lock:                # a PANIC now either stops this GO here, or is sent after it
+            if at <= self.panic_at:
+                return False
+            self.qlab.send(COMMANDS["go"])
+            return True
 
     def needs_passcode(self):
         return bool(self.poller.snapshot().get("needsPasscode"))
@@ -598,6 +635,7 @@ class Hub(threading.Thread):
 
     def run(self):
         qlab = QLabConnection(self.host, self.port)      # /workspaces needs no passcode
+        reported = False
         while True:
             try:
                 reply = qlab.request("/workspaces")
@@ -609,6 +647,13 @@ class Hub(threading.Thread):
             except (OSError, ConnectionError, ValueError) as e:
                 with self.lock:
                     self.online, self.problem = False, connection_problem(e, self.host, self.port)
+            except Exception:                            # must not end for good, see Poller.run()
+                if not reported:
+                    reported = True
+                    report_unexpected("asking for the workspaces")
+                qlab.close()
+                with self.lock:
+                    self.online, self.problem = False, "Unexpected answer from QLab"
             time.sleep(1.0)
 
     def update(self, names):
@@ -883,10 +928,15 @@ class Waveforms:
                     try:
                         env = decode_ffmpeg(key[0])
                     except LookupError:          # say what macOS had to say about the file
-                        raise ValueError(f"{e} (macOS cannot read this file, and ffmpeg is not installed)")
+                        why = "File could not be read" if isinstance(e, OSError) else e
+                        raise ValueError(f"{why} (macOS cannot read this file, and ffmpeg is not installed)")
                 entry["env"], entry["status"] = env, "ok"
-            except (OSError, ValueError) as e:
-                entry["status"], entry["message"] = "error", str(e)
+            except ValueError as e:
+                entry["message"], entry["status"] = str(e), "error"
+            except Exception as e:           # the text of an OSError has the path in it: not for the page
+                entry["message"], entry["status"] = "File could not be read", "error"
+                if not isinstance(e, OSError):
+                    report_unexpected("reading a media file")
 
 
 # ---------------------------------------------------------------- web page
@@ -902,7 +952,7 @@ PAGE = r"""<!DOCTYPE html>
     --bg:#1b1b1b; --panel:#252525; --row-a:#2c2c2c; --row-b:#272727; --line:#3a3a3a;
     --text:#e8e8e8; --dim:#8c8c8c; --header:#9a9a9a;
     --select:#2257d6; --green:#3cb44b; --red:#ff3b30; --yellow:#f5c518; --bar:#0a5c24;
-    --raised:#2e2e2e; --head:#323232; --edge:#5a5a5a; --frame:#858585; --mark:#fff; --inside:#1f3468;
+    --raised:#2e2e2e; --head:#323232; --edge:#5a5a5a; --frame:#858585; --mark:#fff;
     --on:#3a3a3a; --on-text:#fff; --on-edge:#8a8a8a; --seek:#e8862a; --seek-bg:#5a3a10; --press:1.5;
     --go:linear-gradient(#1f3d24,#16301b); --stop:linear-gradient(#4a3a14,#382c0f); --stop-text:#fff;
     --panic:linear-gradient(#4a1c1a,#381513); --pulse-a:#4a1c1a; --pulse-b:#e0352b; --arrow-edge:#fff; --arrow:#fff;
@@ -914,7 +964,7 @@ PAGE = r"""<!DOCTYPE html>
     --bg:#ececf0; --panel:#fff; --row-a:#fff; --row-b:#f3f3f6; --line:#cfcfd6;
     --text:#1b1b1b; --dim:#6a6a70; --header:#55555c;
     --green:#1f8a34; --red:#d42318; --yellow:#a87900; --bar:#a9dfb4;
-    --raised:#f7f7f9; --head:#e2e2e8; --edge:#9a9aa3; --frame:#85858f; --mark:#1b1b1b; --inside:#c9d8fb;
+    --raised:#f7f7f9; --head:#e2e2e8; --edge:#9a9aa3; --frame:#85858f; --mark:#1b1b1b;
     --on:#d3d3db; --on-text:#1b1b1b; --on-edge:#77777f; --seek:#b85c00; --seek-bg:#ffe0bd; --press:.85;
     --go:linear-gradient(#2f9e47,#24833a); --stop:linear-gradient(#f7d25a,#eebd2c); --stop-text:#1b1b1b;
     --panic:linear-gradient(#dc3d33,#c42a21); --pulse-a:#dc3d33; --pulse-b:#6d0b06; --arrow-edge:#85858f; --arrow:#d0d0d9;
@@ -1130,10 +1180,13 @@ PAGE = r"""<!DOCTYPE html>
   .c-fold.folded svg { transform:none; }
   .list.narrow .c-name { padding-left:24px; }
   .list.narrow .c-fold { padding-left:26px; width:52px; }
-  /* folded group that hides the playhead / the selected cue */
-  .row.playhead-inside .c-mark::before { content:""; position:absolute; left:5px; top:10px; width:9px; height:9px;
-           border:2px solid var(--mark); border-radius:50%; }
-  .row.selected-inside { background:var(--inside); }
+  .list.no-groups .c-name { padding-left:8px; }          /* no group in the list: no room needed for fold arrows */
+  /* folded group that hides the playhead / the selected cue: the same marks, dashed */
+  .row.playhead-inside .c-mark::before { content:""; position:absolute; left:5px; top:4px; width:10px; height:22px;
+           background:var(--mark); -webkit-mask:var(--hollow) center / 100% 100% no-repeat; mask:var(--hollow) center / 100% 100% no-repeat;
+           --hollow:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 22'%3E%3Cpath d='M1 1.5L9 11L1 20.5Z' fill='none' stroke='%23000' stroke-width='2' stroke-linejoin='round' stroke-dasharray='3.2 2.2'/%3E%3C/svg%3E"); }
+  .row.selected-inside::after { content:""; position:absolute; inset:1px 1px 1px 18px; border:2px dashed var(--select); border-radius:4px;
+           pointer-events:none; }
   .swatch { position:absolute; left:0; top:0; bottom:0; width:4px; }
   svg.icon { width:18px; height:18px; stroke:currentColor; fill:none; stroke-width:1.6;
              stroke-linecap:round; stroke-linejoin:round; }
@@ -1217,7 +1270,7 @@ PAGE = r"""<!DOCTYPE html>
   .wave.seek-on #wave-canvas { cursor:crosshair; }
   #seek-badge { display:none; color:var(--seek); font-weight:600; }
   .wave.seek-on #seek-badge { display:inline; }
-  /* login, only with --web-passcode: covers the whole page. Near the top, so the iPad's keyboard does not hide it */
+  /* login, only with --web-control-passcode: covers the whole page. Near the top, so the iPad's keyboard does not hide it */
   #login { position:fixed; inset:0; z-index:50; display:flex; justify-content:center; align-items:flex-start;
            padding:16vh 20px 20px; background:var(--bg); }
   #login form { width:100%; max-width:340px; display:flex; flex-direction:column; gap:14px; }
@@ -1226,6 +1279,7 @@ PAGE = r"""<!DOCTYPE html>
                  color:var(--text); font:inherit; font-size:18px; user-select:text; -webkit-user-select:text; }
   #login button { height:48px; border-radius:8px; border:2px solid var(--green); background:var(--go); color:#fff;
                   font:inherit; font-size:18px; font-weight:600; cursor:pointer; }
+  #login-what { margin-top:-8px; font-size:16px; text-align:center; color:var(--header); }
   #login-msg { min-height:22px; font-size:15px; line-height:22px; text-align:center; color:var(--red); }
   #wave-msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
               padding:0 16px; text-align:center; overflow-wrap:anywhere;
@@ -1247,7 +1301,7 @@ PAGE = r"""<!DOCTYPE html>
   <div id="list-box">
   <div class="list" id="list">
     <div class="cols head"><div></div><div></div><div class="c-type"></div>
-      <div class="c-num"><span data-short="No.">Number</span></div><div class="c-name">Name</div><div class="c-dur w-col" id="h-pre"><span data-short="Pre">Pre-wait</span><svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur" id="h-dur"><span data-short="Dur.">Duration</span><svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur w-col" id="h-post"><span data-short="Post">Post-wait</span><svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-auto" title="Continue mode"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.5"/><path d="M12 6.5V22M6 16l6 6 6-6"/></svg></div></div>
+      <div class="c-num" id="h-num"><span data-short="No.">Number</span></div><div class="c-name">Name</div><div class="c-dur w-col" id="h-pre"><span data-short="Pre">Pre-wait</span><svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur" id="h-dur"><span data-short="Dur.">Duration</span><svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-dur w-col" id="h-post"><span data-short="Post">Post-wait</span><svg class="icon" viewBox="0 0 24 24"><path d="M7 3l10 9-10 9"/></svg></div><div class="c-auto" title="Continue mode"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.5"/><path d="M12 6.5V22M6 16l6 6 6-6"/></svg></div></div>
     <div id="rows"></div>
   </div>
   <div id="lost"><div><div id="lost-text"></div><div id="lost-sub"></div>
@@ -1285,6 +1339,7 @@ PAGE = r"""<!DOCTYPE html>
 </div>
 <div id="login" class="hidden"><form id="login-form">
   <label for="login-code">Web Remote for QLab</label>
+  <div id="login-what">Enter the control passcode</div>
   <input id="login-code" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Passcode">
   <button type="submit">Log in</button>
   <div id="login-msg" role="alert"></div>
@@ -1381,8 +1436,33 @@ const RUN = document.documentElement.dataset.run;
 let ctlLocked = !MONITOR && localStorage.getItem("qlabRemoteLocked") === RUN;
 let serverNow = null, serverNowAt = 0;         // the server's clock, from the last poll
 const waiting = new Set();
+// These depend on each other: GO and STOP act on the cue that is selected when they arrive. Two requests
+// can overtake each other on the way, so each of these waits until those pressed before it are answered.
+// The time of the press still counts, so waiting never makes one late. PANIC and Seek never wait.
+const MOVES = ["Selection", "Previous", "Next", "Cue list"], IN_ORDER = [...MOVES, "GO", "STOP"];
+let onTheWay = [];                    // {label, done} of these, in the order they were pressed
+let panics = 0;                       // PANICs pressed here
+function selecting() { return onTheWay.some(j => j.label === "Selection"); }
+async function inOrder(label, send) {
+  const before = [...onTheWay], job = {label}, panicsBefore = panics;
+  onTheWay.push(job);
+  job.done = (async () => {
+    await Promise.all(before.map(j => j.done));
+    if (panics !== panicsBefore) { toast(label + " not sent: PANIC was pressed"); return false; }
+    // cues tapped (or arrow keys pressed) faster than they are sent: only the last one matters
+    const next = onTheWay[onTheWay.indexOf(job) + 1];
+    if (label === "Selection" && before.length && next && next.label === "Selection") return null;
+    const move = before.filter(j => MOVES.includes(j.label)).pop();
+    if (["GO", "STOP", "Previous", "Next"].includes(label) && move && !await move.done) {
+      toast(label + " not sent: QLab did not confirm the cue before it"); return false;
+    }
+    return send();
+  })();
+  try { return await job.done; } finally { onTheWay = onTheWay.filter(j => j !== job); }
+}
 // Send one action. It carries the time of the press and the server drops it when it arrives late,
 // so nothing pressed during a connection problem is carried out afterwards.
+// true = sent, false = not sent or not confirmed, null = a newer selection took its place
 async function post(path, label) {
   if (MONITOR) return false;
   if (ctlLocked) { toast(label + " not sent: controls are locked"); return false; }
@@ -1392,16 +1472,22 @@ async function post(path, label) {
   if (loginShown()) return false;
   if (readOnly) { toast(label + " not sent: view only"); return false; }
   if (label === "GO" && waiting.has(label)) return false;      // the first GO is still on its way
+  if (label === "PANIC") panics++;
+  const url = api(path) + "&at=" + at.toFixed(3);      // now: the workspace may be another one after waiting
+  const send = () => sendNow(url, label);
   waiting.add(label);
+  try { return await (IN_ORDER.includes(label) ? inOrder(label, send) : send()); }
+  finally { waiting.delete(label); }
+}
+async function sendNow(url, label) {
   const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 1500);
   try {
-    const url = api(path);
-    const res = await fetch(url + "&at=" + at.toFixed(3), {method: "POST", signal: abort.signal});
+    const res = await fetch(url, {method: "POST", signal: abort.signal});
     if (res.ok) return true;
     toast(label + " not sent: " + await res.text());
   } catch (e) {
     toast(label + " not confirmed: check QLab before pressing again");
-  } finally { clearTimeout(timer); waiting.delete(label); }
+  } finally { clearTimeout(timer); }
   return false;
 }
 function tickClock() {
@@ -1410,7 +1496,7 @@ function tickClock() {
 }
 setInterval(tickClock, 250); tickClock();
 
-// ---------------------------------------------------------------- login (only with --web-passcode)
+// ---------------------------------------------------------------- login (only with --web-control-passcode)
 // Shown when the server answers 401, also in the middle of a show if the server was restarted.
 function loginShown() { return !document.getElementById("login").classList.contains("hidden"); }
 function showLogin(on) {
@@ -1430,7 +1516,10 @@ async function login(code) {
 // ?passcode=... in the page's address logs in without asking. It stays there, so a bookmark or Home
 // Screen icon keeps it. Tried once each time the login is needed: an old link must not use up the tries.
 const linkCode = new URLSearchParams(location.search).get("passcode");
-if (MONITOR) document.querySelector("#login label").textContent = "Web Remote for QLab: Monitor";
+if (MONITOR) {
+  document.querySelector("#login label").textContent = "Web Remote for QLab: Monitor";
+  document.getElementById("login-what").textContent = "Enter the monitor passcode";
+}
 let linkLogin = linkCode ? "ready" : "used";      // "ready", "busy" or "used"
 async function loginByLink() {
   linkLogin = "busy";
@@ -1587,6 +1676,8 @@ function renderMenus(st) {
 }
 
 let pendingSel = null, pendingAt = 0;
+// shown as selected before QLab says so: while the selection is on its way and shortly after
+function pending() { return pendingAt > 0 && (selecting() || Date.now() - pendingAt < 600); }
 // Monitor, and controls locked: a tapped cue shows its notes and waveform on this page only; QLab's
 // selection and playhead stay as they are. "Follow QLab" (lit while it does, the default) shows QLab's
 // selection again. Unlocking always ends it: with controls, blue is what QLab has selected.
@@ -1595,7 +1686,7 @@ let qlabSel = [], rowOrder = [];      // QLab's selection and the cue order, fro
 let liveRows = [], stateAt = 0;       // running/paused rows, updated every frame
 let lastState = null;
 let rowsKey = null;                   // what the rows on screen were built from; null = build again
-let wide = false;                     // much width: own columns for the pre-wait and post-wait
+let wide = false;                     // own columns for the pre-wait and post-wait (fitCols)
 let narrow = false;                   // little width: smaller buttons and labels
 let press = null;                     // finger on a row that may become a tap
 let focusId = null;                   // cue the list was last scrolled to
@@ -1614,7 +1705,7 @@ const folded = new Set();             // folded groups by cue ID; every page loa
 let hiddenIn = new Map();             // cue inside a folded group -> the visible group row
 function toggleFold(id) {
   if (!folded.delete(id)) folded.add(id);
-  if (lastState) render(lastState, stateAt);
+  redraw();
 }
 // at = when this state arrived (running times are counted from there)
 // The PANIC button pulses while cues fade out, whoever pressed it, and briefly after every PANIC
@@ -1623,18 +1714,24 @@ let panicking = false, panicSentAt = -1e9;
 function showPanic() {
   document.getElementById("panic").classList.toggle("active", panicking || performance.now() - panicSentAt < 700);
 }
-function render(st, at = performance.now()) {
+// fresh = false: the last state drawn again after a tap. It says nothing about the connection now.
+function redraw() { if (lastState) render(lastState, stateAt, false); }
+function render(st, at = performance.now(), fresh = true) {
   lastState = st;
   stateAt = at;
-  setLost(st.connected ? null : st.error || "No connection to QLab", st.loading);
-  showQlabPass(!st.connected && !!st.needsPasscode);
+  if (fresh) {
+    setLost(st.connected ? null : st.error || "No connection to QLab", st.loading);
+    showQlabPass(!st.connected && !!st.needsPasscode);
+  }
   document.getElementById("qlab-pass-ws").textContent = st.workspace ? "Workspace: " + st.workspace : "";
   renderMenus(st);
-  panicking = st.connected && st.rows.some(c => c.panicking);
+  panicking = st.connected && lost === null && st.rows.some(c => c.panicking);
   showPanic();
   // a click is shown at once; QLab's own selection takes over after a short moment
   qlabSel = st.selectedIds || [];
   const groups = new Set(st.rows.map(c => c.parent));      // rows that have children
+  const noGroups = !st.rows.some(c => groups.has(c.id)), list = document.getElementById("list");
+  if (noGroups !== list.classList.contains("no-groups")) { list.classList.toggle("no-groups", noGroups); fitCols(); }
   hiddenIn = new Map();
   for (const c of st.rows) {                               // parents always come first
     if (hiddenIn.has(c.parent)) hiddenIn.set(c.id, hiddenIn.get(c.parent));
@@ -1651,7 +1748,7 @@ function render(st, at = performance.now()) {
   rowOrder = st.rows.map(c => c.id).filter(id => !hiddenIn.has(id));
   if (previewId && !st.rows.some(c => c.id === previewId)) previewId = null;      // other cue list now
   const preview = previewId ? st.rows.find(c => c.id === previewId) : null;
-  const sel = new Set(preview ? [previewId] : Date.now() - pendingAt < 600 ? [pendingSel] : qlabSel);
+  const sel = new Set(preview ? [previewId] : pending() ? [pendingSel] : qlabSel);
   document.getElementById("t-follow").classList.toggle("on", !preview);
   // Rows are only built again when something other than the elapsed times changed, and never
   // under a finger: the browser would lose the tap.
@@ -1672,7 +1769,7 @@ function render(st, at = performance.now()) {
   if (!held && focus !== focusId) { focusId = focus; if (focus) scrollToCue(focus); }
   rowById = new Map(st.rows.map(c => [c.id, c]));
   if (preview) updateWave(previewInfo(preview));
-  else if (Date.now() - pendingAt < 600 && rowById.has(pendingSel)) updateWave(rowById.get(pendingSel));
+  else if (pending() && rowById.has(pendingSel)) updateWave(rowById.get(pendingSel));
   else updateWave(st.sel);
   wRecvAt = at;
   prefetchWaves();
@@ -1834,6 +1931,8 @@ function tickRows() {
 // ---------------------------------------------------------------- waveform
 let wSel = null, wRecvAt = 0;          // last selected-cue info and when it arrived
 let wKey = null, wData = null, wRetry = null;
+const waveFailed = new Map();         // waveKey -> when there was none: asked again after WAVE_RETRY, the file may be fixed
+const WAVE_RETRY = 30000;
 const waveCache = new Map();          // waveKey -> waveform data (kept for the page's lifetime)
 let rowById = new Map();
 // cues with the same file and the same start/end share one waveform
@@ -1855,14 +1954,19 @@ let prefetching = false;
 async function prefetchWaves() {
   if (prefetching) return;
   prefetching = true;
+  const asked = ws;
   try {
     for (const c of rowById.values()) {
+      if (ws !== asked) break;         // another workspace now: these cues are not in it
       const key = waveKey(c);
-      if (!key || waveCache.has(key)) continue;
+      if (!key || waveCache.has(key) || performance.now() - waveFailed.get(key) < WAVE_RETRY) continue;
       const res = await fetch(api("/waveform/" + encodeURIComponent(c.id)), {cache: "no-store"});
-      if (!res.ok) continue;
-      const d = await res.json();
-      if (d.status === "ok") waveCache.set(key, d);
+      const d = res.ok ? await res.json() : {status: "error"};
+      if (!res.ok && ws !== asked) break;
+      if (d.status === "ok") {
+        waveCache.set(key, d);
+        if (key === wKey && !wData) { wData = d; setMsg(""); }      // the selected cue's file can be read now
+      } else if (d.status === "error") waveFailed.set(key, performance.now());
       else if (d.status === "pending") { setTimeout(() => { prefetching = false; prefetchWaves(); }, 500); return; }
     }
   } catch (e) {}
@@ -1962,8 +2066,8 @@ function askLock(on) {
   if (on) {
     askSeek(false);
     document.getElementById("lock-text").innerHTML = ctlLocked
-      ? "<b>Unlock the controls?</b><br>GO, STOP, PANIC, the selection and the keyboard work again on this device."
-      : "<b>Lock the controls?</b><br>This device then only shows the show: no GO, STOP, PANIC, selection or cue list changes, also not from the keyboard, until it is unlocked.";
+      ? "<b>Unlock the controls?</b><br>GO, STOP, PANIC and the keyboard shortcuts work again. Tapping a cue selects it in QLab again and moves the playhead."
+      : "<b>Lock the controls?</b><br>GO, STOP, PANIC, Seek and the keyboard shortcuts are off on this device. You can still tap cues to see their notes and waveform; nothing changes in QLab.";
     document.getElementById("lock-yes").textContent = ctlLocked ? "Unlock" : "Lock";
   }
   document.getElementById("lock-ask").classList.toggle("hidden", !on);
@@ -2004,7 +2108,7 @@ document.getElementById("t-theme").innerHTML = '<svg class="icon" viewBox="0 0 2
 let waveColors = {};                  // the canvas cannot use CSS variables itself
 const view = Object.assign({notes: true, wave: true, scale: 1, theme: null, remaining: {pre: false, dur: false, post: false}},
                            JSON.parse(localStorage.getItem("qlabRemoteView") || "{}"));
-const MAX_WIDTH = 1000, WIDE = 900;
+const MAX_WIDTH = 1000;
 // Narrowest page before the zoom that still leaves the cue names some room. Above 100%, a narrow screen
 // shows the page only as large as that allows (view.scale stays as chosen, for a wider window later).
 const MIN_WIDTH = 300;
@@ -2058,9 +2162,8 @@ function maxWidth() { return MAX_WIDTH / Math.min(scale, 1); }
 function applyWidth() {
   if (fitScale() !== scale) return applyView();      // the window got narrower or wider: other page size, then back here
   const width = Math.min(document.documentElement.clientWidth / scale, maxWidth());
-  if (narrow !== width < 560 || wide !== width >= WIDE) rowsKey = null;
-  narrow = width < 560; wide = width >= WIDE;
-  document.getElementById("list").classList.toggle("wide", wide);
+  if (narrow !== width < 560) rowsKey = null;
+  narrow = width < 560;
   document.getElementById("list").classList.toggle("narrow", narrow);
   document.getElementById("app").classList.toggle("small", narrow);
   // not in vh: Safari and Chrome disagree on what the zoom does to it
@@ -2073,6 +2176,10 @@ function applyWidth() {
 // Times and cue numbers: as wide as their widest text in the font in use. Measured against a box of
 // known width, so the zoom and the iPad's own text scaling are included. Then the name, then the headings.
 let colsKey = null, colTexts = {time: "00:00.00", wait: "00:00.00", numbers: ["0000"]};
+// Room the names keep (page px): below NAME_MIN the squeeze steps start; the pre-wait and post-wait
+// columns show while the names keep NAME_FOR_WAITS, full headings while they keep NAME_FOR_HEADS.
+const NAME_MIN = 90, NAME_FOR_WAITS = 240, NAME_FOR_HEADS = 120;
+let colPx = 1;                        // screen px per page px in the list (zoom, iPad text scaling)
 function fitCols() {
   const list = document.getElementById("list"), probe = el("div", "col-probe"), ref = el("div", "ref");
   const span = (cls, text) => { const s = el("div", cls); s.textContent = text; probe.append(s); return s; };
@@ -2081,34 +2188,59 @@ function fitCols() {
   const nums = colTexts.numbers.map(t => span("n", t));
   probe.append(ref); list.append(probe);
   const px = ref.getBoundingClientRect().width / 100;
-  if (px > 0) {
-    const w = e => e.getBoundingClientRect().width / px;
-    const nw = Math.min(w(most), Math.max(w(least), ...nums.map(w)));
-    list.style.setProperty("--tw", Math.ceil(w(time) + 1) + "px");
-    list.style.setProperty("--tww", Math.ceil(w(wait) + 1) + "px");
-    list.style.setProperty("--nw", Math.ceil(nw + 1) + "px");
-  }
+  const w = e => e.getBoundingClientRect().width / px;
+  const widths = px > 0 && {tw: w(time), tww: w(wait), nw: Math.min(w(most), Math.max(w(least), ...nums.map(w)))};
   probe.remove();
+  if (!widths) return;                             // hidden: measured again when it shows
+  colPx = px;
+  for (const [prop, v] of Object.entries(widths)) list.style.setProperty("--" + prop, Math.ceil(v + 1) + "px");
+  list.classList.remove("wide");
   squeezeCols();
+  // pre-wait and post-wait in their own columns, when the names keep enough room
+  const app = document.getElementById("app");
+  if (!["sq1", "sq2", "sq3", "sq4"].some(c => app.classList.contains(c))) {
+    list.classList.add("wide");
+    if (nameWidth() < NAME_FOR_WAITS) list.classList.remove("wide");
+  }
+  const nowWide = list.classList.contains("wide");
+  if (nowWide !== wide) { wide = nowWide; rowsKey = null; }     // the rows show the waits differently
   fitHeads();
 }
-// a heading that does not fit its column takes its short form
+function nameWidth() { return document.querySelector("#list .head .c-name").getBoundingClientRect().width / colPx; }
+// Headings: the full one where its column can grow for it and the names keep NAME_FOR_HEADS,
+// else the short one. In this order: duration, number, then pre-wait and post-wait together.
 function fitHeads() {
-  for (const s of document.querySelectorAll("#list .head span[data-short]")) {
-    const cell = s.parentElement;
-    if (!s.dataset.long) s.dataset.long = s.textContent;
-    s.textContent = s.dataset.long;
-    if (cell.offsetWidth && cell.scrollWidth > cell.clientWidth + 1) s.textContent = s.dataset.short;
+  const list = document.getElementById("list");
+  const spans = [...document.querySelectorAll("#list .head span[data-short]")];
+  for (const s of spans) { if (!s.dataset.long) s.dataset.long = s.textContent; s.textContent = s.dataset.long; }
+  // how much wider (page px) a heading cell must get to show all it holds
+  const missing = cell => {
+    if (!cell.offsetWidth) return 0;
+    const css = getComputedStyle(cell), kids = [...cell.children];
+    const used = (kids[kids.length - 1].getBoundingClientRect().right - kids[0].getBoundingClientRect().left) / colPx;
+    const room = cell.getBoundingClientRect().width / colPx - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight)
+                 - parseFloat(css.borderLeftWidth) - parseFloat(css.borderRightWidth);
+    return Math.max(0, used - room);
+  };
+  for (const [ids, prop] of [[["h-dur"], "--tw"], [["h-num"], "--nw"], [["h-pre", "h-post"], "--tww"]]) {
+    const cells = ids.map(id => document.getElementById(id));
+    const extra = Math.max(...cells.map(missing));
+    if (!extra) continue;
+    const was = list.style.getPropertyValue(prop);
+    list.style.setProperty(prop, Math.ceil(parseFloat(was) + extra + 1) + "px");
+    if (nameWidth() < NAME_FOR_HEADS || cells.some(c => missing(c) > 0.5)) {
+      list.style.setProperty(prop, was);
+      for (const c of cells) c.querySelector("span[data-short]").textContent = c.querySelector("span[data-short]").dataset.short;
+    }
   }
 }
 // The name column gets what the others leave. When that is too little (large page size on a phone), leave out
-// the continue mode, then also the type icon. Measured, as the times are sized in ch.
+// the continue mode, then also the type icon, then less padding, then narrower page margins.
 function squeezeCols() {
-  const app = document.getElementById("app"), name = document.querySelector("#list .head .c-name");
+  const app = document.getElementById("app");
   const steps = ["sq1", "sq2", "sq3", "sq4"];       // the last one: also less space at the sides of the page
   app.classList.remove(...steps);
-  if (!name.offsetWidth) return;                   // hidden: measure again when it shows
-  for (let i = 0; i < steps.length && name.offsetWidth < 90; i++) {
+  for (let i = 0; i < steps.length && nameWidth() < NAME_MIN; i++) {
     app.classList.remove(...steps); app.classList.add(steps[i]);
   }
 }
@@ -2188,13 +2320,18 @@ function selectCue(id) {
     o.classList.toggle("selected", o.dataset.id === id);
     o.classList.remove("selected-inside");
   }
-  post("/select/" + encodeURIComponent(id), "Selection");
+  post("/select/" + encodeURIComponent(id), "Selection").then(ok => {
+    if (pendingSel !== id || !pendingAt || ok === null) return;
+    if (ok) { pendingAt = Date.now(); return; }
+    pendingAt = 0; rowsKey = null;                     // not selected: show at once what QLab has
+    redraw();
+  });
   if (rowById.has(id)) updateWave(rowById.get(id));   // waveform at once
 }
 // the monitor's own selection: nothing goes to QLab
 function previewCue(id) {
   previewId = id || null; rowsKey = null;
-  if (lastState) render(lastState, stateAt);         // at once, the notes with the next poll
+  redraw();         // at once, the notes with the next poll
 }
 // off: the cue QLab has selected now stays on this page; on: follow QLab's selection again
 onTap("t-follow", () => previewCue(previewId ? null : qlabSel[0]));
@@ -2251,7 +2388,7 @@ function flash(id) {
 }
 function moveSelection(step) {
   if (!rowOrder.length || lost !== null) return;
-  const cur = Date.now() - pendingAt < 600 ? pendingSel : qlabSel[0];
+  const cur = pending() ? pendingSel : qlabSel[0];
   const group = hiddenIn.get(cur);    // selection inside a folded group: continue from the group's row
   if (group && step < 0) { selectCue(group); return; }
   let i = rowOrder.indexOf(group || cur);
@@ -2281,8 +2418,8 @@ document.addEventListener("keydown", ev => {
   const open = menus.find(m => m.isOpen());
   if (open) {                          // keys only close the menu: Esc must not be a PANIC here
     ev.preventDefault(); open.show(false);
-  } else if (seekAsked() && ev.key === "Escape") {     // closes the question, no PANIC; GO keeps working
-    ev.preventDefault(); if (!ev.repeat) askSeek(false);
+  } else if ((seekAsked() || lockAsked()) && ev.key === "Escape") {     // closes the question, no PANIC; GO keeps working
+    ev.preventDefault(); if (!ev.repeat) { askSeek(false); askLock(false); }
   } else if (ev.code === "Space" || ev.key === " ") {
     ev.preventDefault();
     if (!ev.repeat) { flash("go"); fire("go"); }
@@ -2367,7 +2504,7 @@ class Tries:
 
 
 class WebLogin:
-    """Optional passcodes for the web page: --web-passcode for the page with controls,
+    """Optional passcodes for the web page: --web-control-passcode for the page with controls,
     --web-monitor-passcode for /monitor, which only shows. A browser that sent the right one gets a
     cookie with a random token, which is valid until the server stops. Without a monitor passcode
     anyone may monitor; the control login allows monitoring too."""
@@ -2414,7 +2551,24 @@ class WebServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def make_handler(hub, waveforms, login):
+LOCAL_NAMES = (".local", ".lan", ".home", ".internal", ".home.arpa")      # never on the internet
+
+
+def host_allowed(header, own):
+    """Is this Host header an address, a name in a local network, or one in own? A website can point its
+    own name at this machine (DNS rebinding) and would then count as this page for the browser."""
+    if not header:
+        return True                          # not a browser
+    try:
+        host = (urlsplit("//" + header).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    if ":" in host or re.fullmatch(r"[0-9]+(\.[0-9]+){3}", host):
+        return True
+    return bool(host) and ("." not in host or host.endswith(LOCAL_NAMES) or host in own)
+
+
+def make_handler(hub, waveforms, login, own_names=()):
     qlab_tries = Tries()                     # QLab passcodes entered in the page
 
     class Handler(BaseHTTPRequestHandler):
@@ -2428,8 +2582,20 @@ def make_handler(hub, waveforms, login):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")         # no other website may show the page inside its own
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
+
+        def _foreign(self):
+            """Answer and return True if another website is behind this request."""
+            if not host_allowed(self.headers.get("Host"), own_names):
+                self._send(403, b"Open this page with the IP address of the Mac, or with its name ending in .local")
+            elif self.command == "POST" and self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+                self._send(403, b"not from this page")
+            else:
+                return False
+            return True
 
         def _parse(self):
             """(path, last part of the path, query parameters)"""
@@ -2472,6 +2638,8 @@ def make_handler(hub, waveforms, login):
                     self._send(204)
 
         def do_GET(self):
+            if self._foreign():
+                return
             path, name, query = self._parse()
             cookies = self.headers.get("Cookie")
             if path in ("/", "/index.html"):            # the page itself holds nothing from QLab
@@ -2503,6 +2671,8 @@ def make_handler(hub, waveforms, login):
                 self._send(404, b"not found")
 
         def do_POST(self):
+            if self._foreign():
+                return
             path, name, query = self._parse()
             if path == "/login":
                 self._login(query)
@@ -2538,6 +2708,8 @@ def make_handler(hub, waveforms, login):
             if action == "/seek/" and not (re.fullmatch(r"[0-9]+(\.[0-9]+)?", t) and w.poller.media_of(name)):
                 self._send(400, b"bad seek")
                 return
+            if action == "/cmd/" and name == "panic":
+                w.panic_pressed(deadline - COMMAND_EXPIRES)      # before anything that takes time
             try:
                 w.qlab.check_ready(deadline)
                 if not w.qlab.can_control:
@@ -2557,6 +2729,10 @@ def make_handler(hub, waveforms, login):
                     w.qlab.send("/select_id/" + name)
                 elif action == "/list/":
                     w.qlab.send("/currentCueListID/" + name)
+                elif name == "go":
+                    if not w.go(deadline - COMMAND_EXPIRES):
+                        self._send(409, b"PANIC was pressed after it")
+                        return
                 else:
                     w.qlab.send(COMMANDS[name])
                 self._send(204)
@@ -2667,13 +2843,21 @@ def main():
     ap.add_argument("--passcode", default=None,
                     help="QLab OSC passcode, if the workspace has one "
                          "(Workspace Settings > Network). Without it, the page asks for it. Default: none")
-    ap.add_argument("--web-passcode", type=web_passcode, default=None,
-                    help="ask for this passcode on the web page. Separate from the QLab one. Default: none")
+    ap.add_argument("--web-control-passcode", type=web_passcode, default=None,
+                    help="ask for this passcode on the page with controls. Separate from the QLab one. Default: none")
+    ap.add_argument("--web-passcode", type=web_passcode, default=None, dest="old_web_passcode",
+                    help=argparse.SUPPRESS)       # the old name: still works, with a warning
     ap.add_argument("--web-monitor-passcode", type=web_passcode, default=None,
                     help="ask for this passcode on /monitor, the page that only shows. "
                          "Default: none, anyone who can reach the page may watch")
     ap.add_argument("--no-browser", action="store_true", help="do not open the page in the browser")
     args = ap.parse_args()
+    if args.old_web_passcode is not None:
+        if args.web_control_passcode is not None:
+            ap.error("--web-passcode is the old name of --web-control-passcode: give only one of them")
+        print("Note: --web-passcode has been renamed to --web-control-passcode. It still works, "
+              "but please use the new name.", file=sys.stderr, flush=True)
+        args.web_control_passcode = args.old_web_passcode
 
     local = "127.0.0.1" if args.host == "0.0.0.0" else args.host
     waveforms = Waveforms()
@@ -2681,8 +2865,9 @@ def main():
     try:
         if port_taken(local, args.port):     # macOS would let two servers share the port
             raise OSError(errno.EADDRINUSE, "in use")
-        server = WebServer((args.host, args.port), make_handler(hub, waveforms, WebLogin(args.web_passcode, args.port,
-                                                                           args.web_monitor_passcode)))
+        login = WebLogin(args.web_control_passcode, args.port, args.web_monitor_passcode)
+        own_names = {args.host.lower(), socket.gethostname().lower()}
+        server = WebServer((args.host, args.port), make_handler(hub, waveforms, login, own_names))
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             sys.exit(f"Port {args.port} is already in use. Is the remote already running? "
@@ -2698,21 +2883,21 @@ def main():
     if len(sys.argv) == 1:                   # started without arguments: say what is possible
         print(f"Web Remote for QLab is running.\n"
               f"To use it from other devices, stop it and start it with --host 0.0.0.0\n"
-              f"(add --web-passcode <passcode> to protect the page),\n"
+              f"(add --web-control-passcode <passcode> to protect the page),\n"
               f"then open http://{lan_address() or '<IP of this Mac>'}:{args.port} there.\n"
               f"All options: --help. Stop with Ctrl+C.", flush=True)
     # both pages, with their passcode in the address if there is one: such a link logs in by itself
     address = lan_address() or "<IP of this Mac>" if args.host == "0.0.0.0" else args.host
     control, monitor = f"http://{address}:{args.port}/", f"http://{address}:{args.port}/monitor"
-    if args.web_passcode is not None:
-        query = "?passcode=" + quote(os.fsencode(args.web_passcode), safe="")
+    if args.web_control_passcode is not None:
+        query = "?passcode=" + quote(os.fsencode(args.web_control_passcode), safe="")
         url, control = url + "/" + query, control + query
     if args.web_monitor_passcode is not None:
         monitor += "?passcode=" + quote(os.fsencode(args.web_monitor_passcode), safe="")
     print(f"Page with controls:    {control}\n"
           f"Monitor (no controls): {monitor}", flush=True)
-    if args.web_monitor_passcode is not None and args.web_passcode is None:
-        print("Note: without --web-passcode, the page with controls needs no passcode at all.", flush=True)
+    if args.web_monitor_passcode is not None and args.web_control_passcode is None:
+        print("Note: without --web-control-passcode, the page with controls needs no passcode at all.", flush=True)
     if not args.no_browser:                  # the server is already listening, so the page will load
         threading.Thread(target=open_browser, args=(url,), daemon=True).start()
     threading.Thread(target=report_qlab, args=(args,), daemon=True).start()

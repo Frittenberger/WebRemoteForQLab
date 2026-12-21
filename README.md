@@ -41,13 +41,16 @@ with `--host 0.0.0.0` and open `http://<IP of the Mac>:8080` on that device. Any
 on the same network can then fire cues, unless you set a passcode for the page:
 
 ```
-python3 WebRemoteForQLab.py --host 0.0.0.0 --web-passcode <passcode>
+python3 WebRemoteForQLab.py --host 0.0.0.0 --web-control-passcode <passcode>
 ```
 
 Each browser then has to log in once, and again after the script is restarted.
 To skip this, open the page with the passcode in the address and bookmark it:
 `http://<IP of the Mac>:8080/?passcode=<passcode>`. The terminal shows this link at
 the start. Anyone who has the link can control the show.
+
+Instead of the IP address, the Mac's name ending in `.local` works too. Other names,
+such as public domain names, are refused, so that websites cannot reach the remote.
 
 This passcode is separate from the one in QLab. The connection is not encrypted,
 so still use a network you trust.
@@ -60,10 +63,10 @@ only, without moving QLab's selection or playhead. "Follow QLab" (or Esc) goes
 back. It needs no passcode, unless you set one for it:
 
 ```
-python3 WebRemoteForQLab.py --host 0.0.0.0 --web-passcode <passcode> --web-monitor-passcode <passcode>
+python3 WebRemoteForQLab.py --host 0.0.0.0 --web-control-passcode <passcode> --web-monitor-passcode <passcode>
 ```
 
-Without `--web-passcode`, the page with controls stays open to everyone.
+Without `--web-control-passcode`, the page with controls stays open to everyone.
 
 Other options: `--port` (web page port, default 8080), `--qlab-host` and
 `--qlab-port` (default 127.0.0.1 and 53000). Run with `--help` for details.
