@@ -15,7 +15,7 @@ browser controls the one chosen there, independently of other browsers.
 Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
 
 If the QLab workspace has an OSC passcode, pass it with --qlab-passcode 1234
-(each connection logs in with /connect <passcode>). Without it, the page asks for it when QLab
+(each connection logs in with /connect, and with the passcode if that is not enough). Without it, the page asks for it when QLab
 needs one, and the passcode then counts for that workspace until the script stops.
 --web-control-passcode <passcode> is separate: the page with controls then asks for it before it shows
 or does anything. A link with ?passcode=<passcode> logs in by itself. It does not close /monitor.
@@ -185,25 +185,32 @@ class QLabConnection:
             self._login()
 
     def _login(self):
-        """/connect <passcode>; QLab answers "ok:view|edit|control" or "badpass"."""
+        """Log in without a passcode first, then with ours if that does not allow everything: QLab
+        answers "badpass" to any passcode for a workspace that has none."""
         try:
-            self.sock.sendall(slip_encode(build_msg(self.prefix + "/connect", *([self.passcode] if self.passcode else []))))
-            deadline = time.monotonic() + REPLY_TIMEOUT
-            while time.monotonic() < deadline:
-                while self._frames:
-                    addr, arg = parse_msg(self._frames.pop(0))
-                    if addr.startswith("/reply") and addr.endswith("/connect") and arg is not None:
-                        result = str(json.loads(arg).get("data", ""))
-                        if result.startswith("ok"):
-                            self.can_control = ":" not in result or "control" in result
-                            return
-                        raise PasscodeError("Wrong QLab passcode" if self.passcode else
-                                            "This workspace needs its QLab passcode")
-                self._read_frames()
-            raise ConnectionError("QLab did not answer /connect")
+            rights = self._ask_rights()
+            if "control" not in rights and self.passcode:
+                rights = self._ask_rights(self.passcode)
+                if not rights.startswith("ok"):
+                    raise PasscodeError("Wrong QLab passcode")
+            elif rights == "ok:" or not rights.startswith("ok"):
+                raise PasscodeError("This workspace needs its QLab passcode")
+            self.can_control = ":" not in rights or "control" in rights
         except BaseException:
             self.close()
             raise
+
+    def _ask_rights(self, *passcode):
+        """/connect; QLab answers "ok:view|edit|control" (what is allowed, "ok:" = nothing) or "badpass"."""
+        self.sock.sendall(slip_encode(build_msg(self.prefix + "/connect", *passcode)))
+        deadline = time.monotonic() + REPLY_TIMEOUT
+        while time.monotonic() < deadline:
+            while self._frames:
+                addr, arg = parse_msg(self._frames.pop(0))
+                if addr.startswith("/reply") and addr.endswith("/connect") and arg is not None:
+                    return str(json.loads(arg).get("data", ""))
+            self._read_frames()
+        raise ConnectionError("QLab did not answer /connect")
 
     def close(self):
         if self.sock is not None:
@@ -2841,7 +2848,7 @@ def main():
     ap.add_argument("--qlab-host", default="127.0.0.1", help="QLab machine. Default 127.0.0.1")
     ap.add_argument("--qlab-port", type=port_number, default=53000, help="QLab OSC port. Default 53000")
     ap.add_argument("--qlab-passcode", default=None,
-                    help="QLab OSC passcode, if the workspace has one "
+                    help="QLab OSC passcode, used for every workspace that has one "
                          "(Workspace Settings > Network). Without it, the page asks for it. Default: none")
     ap.add_argument("--web-control-passcode", type=web_passcode, default=None,
                     help="ask for this passcode on the page with controls. Separate from the QLab one. Default: none")

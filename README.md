@@ -76,7 +76,7 @@ Without `--web-control-passcode`, the page with controls stays open to everyone.
 | `--port` | Port of the web page | `8080` |
 | `--web-control-passcode` | Passcode for the page with controls | none |
 | `--web-monitor-passcode` | Passcode for `/monitor` | none |
-| `--qlab-passcode` | OSC passcode of QLab, tried on every open workspace | none, the page asks for it |
+| `--qlab-passcode` | OSC passcode of QLab, used for every workspace that has one | none, the page asks for it |
 | `--qlab-host` | Machine that runs QLab | `127.0.0.1` (this Mac) |
 | `--qlab-port` | OSC port of QLab | `53000` |
 | `--no-browser` | Do not open the page in the browser at the start | off |
